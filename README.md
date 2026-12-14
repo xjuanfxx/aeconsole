@@ -56,6 +56,21 @@ theme) or `.svg` files in `vendors\` before building the setup, named after the
 vendor slug in `src\vendor.rs` (e.g. `redgiant.png`), or drop them in
 `%APPDATA%\AeConsole\vendors`. Without them, effects show a lettered badge.
 
+## Releasing
+
+Releases are built by GitHub Actions (`.github/workflows/release.yml`):
+
+1. Bump `version` in both `Cargo.toml` and `setup/Cargo.toml`, and commit.
+2. Tag and push: `git tag v0.2.0` then `git push origin main v0.2.0`.
+
+The workflow builds the plugin and the setup and publishes the release with
+`AeConsole-Setup.exe`. Running it by hand from the Actions tab only builds, and
+leaves the setup as an artifact to try first.
+
+The setup's vendor logos come from the draft release `logos` (`vendors.zip`),
+which only the repository's maintainers can see. To update them, zip the files
+from `vendors\` and run `gh release upload logos vendors.zip --clobber`.
+
 ## Fonts
 
 Inter, Archivo and JetBrains Mono, under the SIL Open Font License (see

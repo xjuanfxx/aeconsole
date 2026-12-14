@@ -1,0 +1,79 @@
+# Builds the plugin and the setup on Windows.
+# - Push a tag like v0.2.0: publishes a GitHub release with AeConsole-Setup.exe.
+# - Run it by hand (Actions → Release → Run workflow): only builds, and leaves
+#   the setup as a workflow artifact to try before tagging.
+#
+# The vendor logos are not in the repository: they live in the private draft
+# release "logos" (vendors.zip), which only people with push access and this
+# workflow can see. Update them with:  gh release upload logos vendors.zip --clobber
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check versions
+        shell: pwsh
+        run: |
+          $v1 = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $v2 = (Select-String -Path setup/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($v1 -ne $v2) { throw "Cargo.toml ($v1) and setup/Cargo.toml ($v2) have different versions" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$v1") {
+            throw "Tag $env:GITHUB_REF_NAME doesn't match the version in Cargo.toml (v$v1)"
+          }
+          "VERSION=$v1" >> $env:GITHUB_ENV
+
+      - name: Get vendor logos
+        shell: pwsh
+        run: |
+          gh release download logos --repo $env:GITHUB_REPOSITORY --pattern vendors.zip --dir $env:RUNNER_TEMP
+          Expand-Archive "$env:RUNNER_TEMP/vendors.zip" -DestinationPath vendors
+          "Logos: $((Get-ChildItem vendors -File).Count)"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            setup/target
+          key: cargo-${{ hashFiles('Cargo.lock', 'setup/Cargo.lock') }}
+
+      - name: Build plugin
+        run: cargo build --release --locked
+
+      - name: Build setup
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/aeconsole.dll dist/AeConsole.aex
+          cargo build --release --locked --manifest-path setup/Cargo.toml
+          Copy-Item setup/target/release/AeConsole-Setup.exe dist/
+
+      - name: Upload artifact
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AeConsole-Setup-${{ env.VERSION }}
+          path: dist/AeConsole-Setup.exe
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          gh release create $env:GITHUB_REF_NAME dist/AeConsole-Setup.exe `
+            --repo $env:GITHUB_REPOSITORY `
+            --title "AeConsole $env:VERSION" `
+            --generate-notes
