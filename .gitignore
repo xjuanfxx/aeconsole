@@ -1,0 +1,6 @@
+target/
+dist/
+install.log
+# Vendor logos are trademarks of their owners: kept local, not in the repo.
+vendors/
+copy-logos.ps1
