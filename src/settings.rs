@@ -13,7 +13,7 @@ use std::time::SystemTime;
 pub struct Settings {
     /// Atajo para abrir la consola: "Ctrl+Space", "Shift+Space", "Ctrl+Alt+F"…
     pub hotkey: String,
-    /// id del tema: "catppuccin-mocha", "aetint" (sigue a AeTint), o el id de un tema de `custom_themes`.
+    /// id del tema: "aeconsole", "aetint" (sigue a AeTint), o el id de un tema de `custom_themes`.
     pub theme: String,
     /// Sin capas seleccionadas, crear una capa de ajuste para el efecto.
     pub adjustment_layer_when_nothing_selected: bool,
@@ -74,7 +74,7 @@ impl Default for Settings {
         }
         Settings {
             hotkey: "Ctrl+Space".into(),
-            theme: "catppuccin-mocha".into(),
+            theme: "aeconsole".into(),
             adjustment_layer_when_nothing_selected: true,
             open_effect_controls: true,
             open_at_mouse: true,

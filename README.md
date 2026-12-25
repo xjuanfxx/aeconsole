@@ -1,33 +1,77 @@
-# AeConsole
+<p align="center">
+  <img src="docs/img/banner.webp" alt="AeConsole: type a few letters and apply any effect in After Effects" width="100%">
+</p>
 
-A fast, keyboard-first search console for After Effects on Windows and macOS: a
-modern replacement for FXConsole. Press the hotkey, type, and apply effects, presets
-and menu commands to the selected layers.
+<p align="center">
+  <a href="../../releases/latest/download/AeConsole-Setup.exe"><b>Download for Windows</b></a> ·
+  <a href="../../releases/latest/download/AeConsole.pkg"><b>Download for macOS</b></a> (experimental) ·
+  <a href="../../releases">All releases</a> ·
+  <a href="#building">Build it</a>
+</p>
 
-- Fuzzy search over every installed effect, animation preset and command
-- Apply to the selected layers, or on a new adjustment layer (Shift+Enter)
-- Effect Controls comes to the front with the new effect selected, ready to tweak
-  (can be turned off in Settings > General)
-- Favorites (Ctrl+F), aliases (Ctrl+Enter) and per-item shortcuts (Ctrl+K)
-- Quick frame export: PNG, JPG or clipboard, at the comp's resolution or Full
-- Themes (Catppuccin Mocha by default) and vendor badges per effect
-- Settings inside the console, no extra windows
+AeConsole is a search bar for After Effects. Press **Ctrl + Space**, type a few
+letters and press **Enter**: the effect, preset or menu command is applied to the
+selected layers, without a trip through the menus. It is a modern replacement for
+FXConsole, native on Windows and macOS.
 
-The interface is native on both systems (Direct2D on Windows; CoreGraphics and
-AppKit on macOS 11 or later, Intel and Apple Silicon). The Windows version is
-tested with After Effects 2024–2027. **The macOS version is experimental**: it is
-tested automatically on real Macs, but with a program that stands in for After
-Effects, and we don't know yet if After Effects 25.2 and later accepts its
-signature. If you try it, please [open an issue](../../issues) with your After
-Effects version and how it went.
+## What it does
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/img/search.webp" alt="Searching blur shows effects and presets, with the logo of each vendor"></td>
+    <td width="50%"><img src="docs/img/keys.webp" alt="Giving Gaussian Blur the alias gb and the shortcut Ctrl+Alt+B"></td>
+  </tr>
+  <tr>
+    <td valign="top"><b>Finds everything.</b> Installed effects, animation presets and menu commands, with a search that forgives what you leave out. Third-party effects show who makes them.</td>
+    <td valign="top"><b>Learns your names.</b> Give an effect an alias (<code>gb</code>), its own shortcut, or a star to keep it on top.</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/img/frame.webp" alt="Frame export settings: PNG, JPG or copy, at the comp's resolution or full"></td>
+    <td width="50%"><img src="docs/img/themes.webp" alt="Appearance settings with a grid of themes"></td>
+  </tr>
+  <tr>
+    <td valign="top"><b>Exports the frame.</b> The camera saves the current frame as PNG or JPG, or copies it, at the comp's resolution or Full.</td>
+    <td valign="top"><b>Matches your setup.</b> Twelve themes, plus one that follows your AeTint palette live. Settings open inside the console.</td>
+  </tr>
+</table>
+
+It also applies on a new adjustment layer (**Shift + Enter**), and brings Effect
+Controls to the front with the new effect selected, ready to tweak. You can turn
+that off in Settings > General.
+
+<p align="center">
+  <img src="docs/img/palettes.webp" alt="The console in eight of its themes" width="100%">
+</p>
+
+## Shortcuts
+
+| Key | Action |
+| --- | --- |
+| Enter | Apply |
+| Shift+Enter | Apply on an adjustment layer |
+| Ctrl+F | Add / remove favorite |
+| Ctrl+Enter | Add alias |
+| Ctrl+K | Assign shortcut |
+| Ctrl+, | Settings |
+| Esc | Close |
+
+Ctrl+Space opens the console on both systems. On macOS, the rest use Cmd instead
+of Ctrl.
 
 ## Install
 
 ### Windows
 
-Download `AeConsole-Setup.exe` from [Releases](../../releases), close After
-Effects and run it. It installs `AeConsole.aex` into every After Effects version
-it finds and can move FXConsole aside (and restore it when uninstalling).
+<p align="center">
+  <img src="docs/img/setup.webp" alt="The setup installing AeConsole in three versions of After Effects" width="620">
+</p>
+
+1. Download [`AeConsole-Setup.exe`](../../releases/latest/download/AeConsole-Setup.exe).
+2. Close After Effects and run it.
+3. Choose the versions of After Effects you want, and press **Install**.
+
+If you have FXConsole, the setup can set it aside; uninstalling AeConsole brings
+it back. To update or uninstall, run the setup again.
 
 ### macOS
 
@@ -51,20 +95,17 @@ Download `AeConsole.pkg`, quit After Effects and open it.
 - To uninstall, open `Uninstall AeConsole.command` in
   `/Library/Application Support/AeConsole` (it is also in the zip).
 
-## Shortcuts
+## Compatibility
 
-| Key | Action |
+| | Status |
 | --- | --- |
-| Enter | Apply |
-| Shift+Enter | Apply on an adjustment layer |
-| Ctrl+F | Add / remove favorite |
-| Ctrl+Enter | Add alias |
-| Ctrl+K | Assign shortcut |
-| Ctrl+, | Settings |
-| Esc | Close |
+| Windows | Tested with After Effects 2024–2027 |
+| macOS 11 or later, Intel and Apple Silicon | **Experimental** |
 
-Ctrl+Space opens the console on both systems. On macOS, the rest use Cmd instead
-of Ctrl.
+The macOS version is tested automatically on real Macs, but with a program that
+stands in for After Effects, and we don't know yet if After Effects 25.2 and later
+accepts its signature. If you try it, please [open an issue](../../issues) with
+your After Effects version and how it went.
 
 ## Building
 
@@ -133,6 +174,20 @@ the top of the workflow file.
 The installers' vendor logos come from the draft release `logos` (`vendors.zip`),
 which only the repository's maintainers can see. To update them, zip the files
 from `vendors\` and run `gh release upload logos vendors.zip --clobber`.
+
+### Logo and images
+
+The logo is a keyframe with the console's prompt cut out of it. It lives in
+`docs/brand`, and `setup/src/mark.rs` draws it in the setup. The images of this page
+come from the plugin and the setup themselves, with demo data: see
+`tools/make_art.py`. To see the setup without installing anything, build it with
+`SETUP_PREVIEW=1`.
+
+## Author
+
+AeConsole is made by [xjuanfxx](https://github.com/xjuanfxx). It is not affiliated
+with Adobe or Video Copilot, and the names and logos of other products belong to
+their owners.
 
 ## Fonts
 

@@ -1627,7 +1627,7 @@ pub fn on_wheel(d: f32) {
 pub fn demo(line: &str) {
     let mut parts = line.splitn(4, ' ');
     let out = parts.next().unwrap_or("demo.png").to_string();
-    let theme_id = parts.next().unwrap_or("catppuccin-mocha").to_string();
+    let theme_id = parts.next().unwrap_or("aeconsole").to_string();
     let view = parts.next().unwrap_or("console").to_string();
     let query = parts.next().unwrap_or("").to_string();
     std::panic::set_hook(Box::new(|i| crate::log(&format!("demo: {i}"))));
@@ -1648,7 +1648,7 @@ fn demo_data(theme_id: &str) {
         ("Fractal Noise", "ADBE Fractal Noise", "Noise & Grain"), ("Turbulent Displace", "ADBE Turbulent Displace", "Distort"),
         ("Wave Warp", "ADBE Wave Warp", "Distort"), ("Echo", "ADBE Echo", "Time"), ("Gradient Ramp", "ADBE Ramp", "Generate"),
         ("Bilateral Blur", "ADBE Bilateral", "Blur & Sharpen"), ("Compound Blur", "ADBE Compound Blur", "Blur & Sharpen"),
-        ("S_Blur", "S_Blur", "Sapphire Blur+Sharpen"), ("BCC Lens Blur", "BCC Lens Blur", "BCC Blur"), ("Shine", "tc Shine", "RG Trapcode"),
+        ("S_Blur", "S_Blur", "Sapphire Blur+Sharpen"), ("S_Glow", "S_Glow", "Sapphire Lighting"), ("BCC Glow", "BCC Glow", "BCC Lights"), ("BCC Lens Blur", "BCC Lens Blur", "BCC Blur"), ("Shine", "tc Shine", "RG Trapcode"),
         ("Optical Flares", "VIDEOCOPILOT OpticalFlares", "Video Copilot"),
         ("S_BlurOld", "S_BlurOld", "Obsolete"), ("Old Glow", "VIDEOCOPILOT OldGlow", "_Obsolete"),
     ];

@@ -133,6 +133,12 @@ impl Gfx {
         }
     }
 
+    /// Una fuente fuera de las habituales (la usa el setup para el nombre).
+    #[allow(dead_code)]
+    pub fn font(&self, fam: Fam, weight: i32, size: f32) -> Font {
+        let coll = font_collection(&self.dw).filter(|c| has_family(c, w!("Inter")));
+        make_fmt(&self.dw, coll.as_ref(), "Segoe Fluent Icons", fam, weight, size)
+    }
 }
 
 fn make_fmt(dw: &IDWriteFactory, coll: Option<&IDWriteFontCollection>, icons: &str, fam: Fam, weight: i32, size: f32) -> IDWriteTextFormat {

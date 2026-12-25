@@ -100,6 +100,8 @@ impl ThemeDef {
 #[rustfmt::skip]
 const BUILTIN: &[(&str, &str, [&str; 13])] = &[
     // id, nombre, [base, mantle, crust, surface0, surface1, overlay, subtext, text, accent, green, peach, yellow, red]
+    // el primero es el predeterminado: el morado de AeTint, para quien no lo tenga
+    ("aeconsole", "AeConsole", ["#1E1E2E","#181825","#11111B","#313244","#45475A","#7F849C","#A6ADC8","#CDD6F4","#7A80C2","#A6E3A1","#FAB387","#F9E2AF","#F38BA8"]),
     ("catppuccin-mocha", "Catppuccin Mocha", ["#1E1E2E","#181825","#11111B","#313244","#45475A","#7F849C","#A6ADC8","#CDD6F4","#CBA6F7","#A6E3A1","#FAB387","#F9E2AF","#F38BA8"]),
     ("catppuccin-macchiato", "Catppuccin Macchiato", ["#24273A","#1E2030","#181926","#363A4F","#494D64","#8087A2","#A5ADCB","#CAD3F5","#C6A0F6","#A6DA95","#F5A97F","#EED49F","#ED8796"]),
     ("catppuccin-frappe", "Catppuccin Frappé", ["#303446","#292C3C","#232634","#414559","#51576D","#838BA7","#A5ADCE","#C6D0F5","#CA9EE6","#A6D189","#EF9F76","#E5C890","#E78284"]),

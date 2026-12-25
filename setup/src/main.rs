@@ -5,6 +5,7 @@
 
 #[path = "../../src/gfx.rs"]
 mod gfx;
+mod mark;
 #[path = "../../src/theme.rs"]
 mod theme;
 #[path = "../../src/vendor.rs"]
@@ -18,7 +19,7 @@ mod settings {
 }
 fn log(_: &str) {}
 
-use gfx::{inside, on, rect, Align, Gfx, Painter};
+use gfx::{col, inside, on, rect, v2, Align, Font, Gfx, Painter};
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -42,20 +44,54 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 include!(concat!(env!("OUT_DIR"), "/payload.rs"));
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const W: f32 = 500.0;
-const H: f32 = 450.0;
-const TITLE: f32 = 44.0;
-const PAD: f32 = 28.0;
+const REPO: &str = "https://github.com/xjuanfxx/aeconsole";
+const AUTHOR: &str = "https://github.com/xjuanfxx";
+/// Ensayo (compilado con SETUP_PREVIEW=1): la misma ventana, sin tocar nada en el disco.
+const REHEARSAL: bool = option_env!("SETUP_PREVIEW").is_some();
+const W: f32 = 620.0;
+const PAD: f32 = 36.0;
+/// donde empieza el panel: arriba queda el nombre
+const PANEL: f32 = 154.0;
+const BAR: f32 = 48.0;
+const ROW: f32 = 36.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const TIMER_ANIM: usize = 1;
-const TIMER_POLL: usize = 2;
+const TIMER: usize = 1;
 
 // ---------------------------------------------------------------------------------------------
 // Datos del sistema
 
+/// Cómo está el plugin en un After Effects.
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Absent,
+    Current,
+    Other,
+}
+
 struct Ae {
     ver: String,
     plug: PathBuf,
+    state: State,
+    chosen: bool,
+    open: bool,
+    /// cómo le fue en esta pasada
+    result: Option<bool>,
+    /// destello de la fila al terminar, de 1 a 0
+    flash: f32,
+}
+
+impl Ae {
+    fn new(ver: String, plug: PathBuf) -> Ae {
+        let state = match fs::read(plug.join("AeConsole.aex")) {
+            Ok(b) if b == AEX => State::Current,
+            Ok(_) => State::Other,
+            Err(_) => State::Absent,
+        };
+        Ae { ver, plug, state, chosen: true, open: false, result: None, flash: 0.0 }
+    }
+    fn here(&self) -> bool {
+        self.state != State::Absent
+    }
 }
 
 fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
@@ -76,7 +112,7 @@ fn find_ae() -> Vec<Ae> {
                     let name = e.file_name().to_string_lossy().to_string();
                     let ver = name.strip_prefix("Adobe After Effects ")?.to_string();
                     let plug = e.path().join("Support Files").join("Plug-ins");
-                    plug.is_dir().then_some(Ae { ver, plug })
+                    plug.is_dir().then(|| Ae::new(ver, plug))
                 })
                 .collect()
         })
@@ -99,17 +135,17 @@ fn find_named(dir: &Path, name: &str, depth: u32, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn ae_running() -> bool {
+/// Los After Effects abiertos: la carpeta de cada uno, o `None` si no se pudo saber cuál es.
+fn ae_running() -> Vec<Option<PathBuf>> {
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return vec![] };
         let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut found = false;
+        let mut found = vec![];
         if Process32FirstW(snap, &mut e).is_ok() {
             loop {
                 let n = String::from_utf16_lossy(&e.szExeFile[..e.szExeFile.iter().position(|&c| c == 0).unwrap_or(0)]);
                 if n.eq_ignore_ascii_case("AfterFX.exe") {
-                    found = true;
-                    break;
+                    found.push(exe_folder(e.th32ProcessID));
                 }
                 if Process32NextW(snap, &mut e).is_err() {
                     break;
@@ -119,6 +155,23 @@ fn ae_running() -> bool {
         let _ = CloseHandle(snap);
         found
     }
+}
+
+fn exe_folder(pid: u32) -> Option<PathBuf> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+        let _ = CloseHandle(h);
+        ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]))).and_then(|p| p.parent().map(Path::to_path_buf))
+    }
+}
+
+/// Si el After Effects de esta carpeta Plug-ins está abierto (ante la duda, sí).
+fn is_open(plug: &Path, running: &[Option<PathBuf>]) -> bool {
+    let low = |p: &Path| p.to_string_lossy().to_lowercase();
+    running.iter().any(|r| r.as_ref().map(|r| plug.parent().is_some_and(|d| low(d) == low(r))).unwrap_or(true))
 }
 
 fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -138,7 +191,7 @@ fn user_prefs(appdata: &Path) -> (String, String) {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
-    let t = v.get("theme").and_then(|x| x.as_str()).unwrap_or("catppuccin-mocha").to_string();
+    let t = v.get("theme").and_then(|x| x.as_str()).unwrap_or("aeconsole").to_string();
     let h = v.get("hotkey").and_then(|x| x.as_str()).unwrap_or("Ctrl+Space").to_string();
     (t, h)
 }
@@ -162,138 +215,156 @@ enum Action {
     Uninstall,
 }
 
+/// A qué fila pertenece el resultado de un paso.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Row {
+    Ae(usize),
+    Fx,
+    Logos,
+}
+
 #[derive(Default)]
 struct Progress {
     done: f32,
-    step: String,
-    log: Vec<(bool, String)>,
+    log: Vec<(Row, Result<(), String>)>,
     finished: bool,
 }
 
 struct Plan {
     action: Action,
-    aes: Vec<(String, PathBuf)>,
+    /// fila, versión y carpeta Plug-ins
+    aes: Vec<(usize, String, PathBuf)>,
     fx: Vec<PathBuf>,
-    disable_fx: bool,
     backup: PathBuf,
     vendors: PathBuf,
 }
 
-fn run(plan: Plan, prog: Arc<Mutex<Progress>>) {
-    let mut steps: Vec<Box<dyn FnOnce() -> Option<(bool, String)> + Send>> = vec![];
+type Step = Box<dyn FnOnce() -> Option<(Row, Result<(), String>)> + Send>;
+
+fn steps(plan: Plan) -> Vec<Step> {
+    let mut steps: Vec<Step> = vec![];
     match plan.action {
         Action::Install => {
-            for (ver, plug) in plan.aes.clone() {
+            for (i, ver, plug) in plan.aes.clone() {
+                steps.push(Box::new(move || Some((Row::Ae(i), fs::write(plug.join("AeConsole.aex"), AEX).map_err(|e| format!("After Effects {ver}: {e}"))))));
+            }
+            for p in plan.fx {
+                let Some((_, ver, _)) = plan.aes.iter().find(|(_, _, plug)| p.starts_with(plug)).cloned() else { continue };
+                let to = plan.backup.join(&ver).join("FXConsole.aex");
+                steps.push(Box::new(move || Some((Row::Fx, move_file(&p, &to).map_err(|e| format!("FXConsole ({ver}): {e}"))))));
+            }
+            // sin logos incluidos (compilado desde el repo): no se toca la carpeta de logos
+            if !LOGOS.is_empty() {
+                let vendors = plan.vendors;
                 steps.push(Box::new(move || {
-                    Some(match fs::write(plug.join("AeConsole.aex"), AEX) {
-                        Ok(_) => (true, format!("After Effects {ver}")),
-                        Err(e) => (false, format!("After Effects {ver}: {e}")),
-                    })
+                    let r = fs::create_dir_all(&vendors).and_then(|_| LOGOS.iter().try_for_each(|(n, b)| fs::write(vendors.join(n), b)));
+                    Some((Row::Logos, r.map_err(|e| format!("Vendor logos: {e}"))))
                 }));
             }
-            if plan.disable_fx {
-                for p in plan.fx.clone() {
-                    let ver = plan.aes.iter().find(|(_, plug)| p.starts_with(plug)).map(|a| a.0.clone()).unwrap_or_default();
-                    let to = plan.backup.join(&ver).join("FXConsole.aex");
-                    steps.push(Box::new(move || {
-                        Some(match move_file(&p, &to) {
-                            Ok(_) => (true, format!("FXConsole set aside ({ver})")),
-                            Err(e) => (false, format!("FXConsole ({ver}): {e}")),
-                        })
-                    }));
-                }
-            }
-            let vendors = plan.vendors.clone();
-            // sin logos incluidos (compilado desde el repo): no se toca la carpeta de logos
-            if !LOGOS.is_empty() { steps.push(Box::new(move || {
-                let ok = fs::create_dir_all(&vendors).is_ok() && LOGOS.iter().all(|(n, b)| fs::write(vendors.join(n), b).is_ok());
-                Some((ok, format!("{} vendor logos", LOGOS.len())))
-            })); }
         }
         Action::Uninstall => {
-            for (ver, plug) in plan.aes.clone() {
+            for (i, ver, plug) in plan.aes {
                 let bk = plan.backup.join(&ver).join("FXConsole.aex");
-                let plug2 = plug.clone();
-                let ver2 = ver.clone();
+                let (plug2, ver2) = (plug.clone(), ver.clone());
                 steps.push(Box::new(move || {
                     let dst = plug.join("AeConsole.aex");
-                    if !dst.exists() {
-                        return None;
-                    }
-                    Some(match fs::remove_file(&dst) {
-                        Ok(_) => (true, format!("Removed from After Effects {ver}")),
-                        Err(e) => (false, format!("After Effects {ver}: {e}")),
-                    })
+                    dst.exists().then(|| (Row::Ae(i), fs::remove_file(&dst).map_err(|e| format!("After Effects {ver}: {e}"))))
                 }));
                 steps.push(Box::new(move || {
-                    if !bk.exists() {
-                        return None;
-                    }
-                    Some(match move_file(&bk, &plug2.join("VideoCopilot").join("FXConsole.aex")) {
-                        Ok(_) => (true, format!("FXConsole restored ({ver2})")),
-                        Err(e) => (false, format!("FXConsole ({ver2}): {e}")),
-                    })
+                    bk.exists().then(|| (Row::Fx, move_file(&bk, &plug2.join("VideoCopilot").join("FXConsole.aex")).map_err(|e| format!("FXConsole ({ver2}): {e}"))))
                 }));
             }
         }
     }
+    steps
+}
+
+fn run(steps: Vec<Step>, prog: Arc<Mutex<Progress>>) {
+    std::thread::sleep(Duration::from_millis(350));
     let n = steps.len().max(1) as f32;
     for (i, s) in steps.into_iter().enumerate() {
         let r = s();
-        if let Some((ok, msg)) = r {
+        let shown = r.is_some();
+        {
             let mut p = prog.lock().unwrap();
-            p.step = msg.clone();
-            p.log.push((ok, msg));
+            p.log.extend(r);
+            p.done = (i + 1) as f32 / n;
         }
-        prog.lock().unwrap().done = (i + 1) as f32 / n;
         // que se vea avanzar (copiar es instantáneo)
-        std::thread::sleep(Duration::from_millis(220));
+        if shown {
+            std::thread::sleep(Duration::from_millis(320));
+        }
     }
     std::thread::sleep(Duration::from_millis(250));
     prog.lock().unwrap().finished = true;
 }
 
 // ---------------------------------------------------------------------------------------------
-// Interfaz
+// Interfaz: la ventana es la consola del plugin. La barra escribe lo que va a hacer y cada
+// After Effects es un resultado.
 
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
     Home,
+    Confirm,
     Working,
     Done,
+    Failed,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Act {
     Close,
-    Install,
-    Uninstall,
+    Minimize,
+    Toggle(usize),
     ToggleFx,
+    Install,
+    AskUninstall,
+    Uninstall,
+    Back,
+    Open(&'static str),
 }
 
 struct App {
     hwnd: HWND,
     rt: Option<ID2D1HwndRenderTarget>,
     g: Gfx,
+    big: Font,
+    line: Font,
     t: Theme,
     dpi: f32,
+    /// alto de la ventana (según cuántos After Effects haya)
+    h: f32,
     screen: Screen,
     action: Action,
     aes: Vec<Ae>,
-    installed: bool,
     fx: Vec<PathBuf>,
     disable_fx: bool,
-    ae_open: bool,
+    fx_result: Option<bool>,
     hotkey: String,
     backup: PathBuf,
     vendors_dir: PathBuf,
-    logos: vendor::Logos,
-    shown: Vec<vendor::Vendor>,
     prog: Arc<Mutex<Progress>>,
-    bar: f32,
+    /// cuántos resultados del trabajo ya se mostraron
+    seen: usize,
+    problem: String,
     regions: Vec<(D2D_RECT_F, Act)>,
     mouse: (f32, f32),
-    opened: Instant,
+    /// control con el teclado: posición en `regions`
+    focus: Option<usize>,
+    motion: bool,
+    // animación
+    clock: f32,
+    name: f32,
+    typed: Vec<char>,
+    next_key: f32,
+    typed_at: f32,
+    bar: f32,
+    morph: f32,
+    push: f32,
+    push_speed: f32,
+    blink: bool,
+    polled: f32,
 }
 
 thread_local! {
@@ -304,52 +375,79 @@ fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
 }
 
+/// "2024, 2026 and 2027"
+fn listed(v: &[&str]) -> String {
+    match v {
+        [] => String::new(),
+        [a] => a.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+const NAME: &str = "AECONSOLE";
+
 impl App {
-    fn new(hwnd: HWND, dpi: f32) -> App {
-        let aes = find_ae();
-        let installed = aes.iter().any(|a| a.plug.join("AeConsole.aex").exists());
-        let mut fx = vec![];
-        for a in &aes {
-            find_named(&a.plug, "FXConsole.aex", 3, &mut fx);
-        }
+    fn new(dpi: f32) -> App {
         let docs = known_folder(&FOLDERID_Documents).unwrap_or_else(|| PathBuf::from("."));
         let appdata = known_folder(&FOLDERID_RoamingAppData).unwrap_or_else(|| PathBuf::from("."));
         let (theme_id, hotkey) = user_prefs(&appdata);
-        // los logos se sacan a una carpeta temporal para dibujarlos con el mismo código del plugin
-        let tmp = vendor::folder();
-        let _ = fs::create_dir_all(&tmp);
-        let mut shown = vec![];
-        for (name, bytes) in LOGOS {
-            let _ = fs::write(tmp.join(name), bytes);
-            let stem = name.trim_end_matches(".png").trim_end_matches(".svg").trim_end_matches(".mono");
-            if !shown.iter().any(|v: &vendor::Vendor| v.slug == stem) {
-                shown.push(vendor::Vendor { slug: stem.to_string(), mono: stem[..2.min(stem.len())].to_uppercase(), name: String::new() });
+        let mut fx = vec![];
+        let aes = if REHEARSAL {
+            fx.push(PathBuf::from("rehearsal"));
+            ["2025", "2026", "2027"].iter().map(|v| Ae::new(v.to_string(), PathBuf::from("rehearsal").join(v))).collect()
+        } else {
+            find_ae()
+        };
+        if !REHEARSAL {
+            for a in &aes {
+                find_named(&a.plug, "FXConsole.aex", 3, &mut fx);
             }
         }
-        App {
-            hwnd,
+        let mut motion = windows::core::BOOL(1);
+        unsafe {
+            let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut motion as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        }
+        let g = Gfx::new();
+        let rows = aes.len().max(1) as f32;
+        let mut app = App {
+            hwnd: HWND::default(),
             rt: None,
-            g: Gfx::new(),
-            t: resolve_theme(&theme_id),
+            big: g.font(gfx::Fam::Archivo, 800, 56.0),
+            line: g.font(gfx::Fam::Inter, 500, 16.0),
+            g,
+            t: resolve_theme(if REHEARSAL { "aeconsole" } else { &theme_id }),
             dpi,
+            h: PANEL + BAR + 32.0 + rows * ROW + if fx.is_empty() { 0.0 } else { 30.0 + 44.0 } + 8.0 + 112.0,
             screen: Screen::Home,
             action: Action::Install,
             aes,
-            installed,
             disable_fx: !fx.is_empty(),
             fx,
-            ae_open: ae_running(),
-            hotkey,
+            fx_result: None,
+            hotkey: if REHEARSAL { "Ctrl+Space".into() } else { hotkey },
             backup: docs.join("FXConsole-backup"),
             vendors_dir: appdata.join("AeConsole").join("vendors"),
-            logos: Default::default(),
-            shown,
             prog: Default::default(),
-            bar: 0.0,
+            seen: 0,
+            problem: String::new(),
             regions: vec![],
             mouse: (-1.0, -1.0),
-            opened: Instant::now(),
-        }
+            focus: None,
+            motion: motion.as_bool(),
+            clock: 0.0,
+            name: 0.0,
+            typed: vec![],
+            next_key: 0.75,
+            typed_at: 0.0,
+            bar: 0.0,
+            morph: 0.0,
+            push: 0.0,
+            push_speed: 0.0,
+            blink: true,
+            polled: 0.0,
+        };
+        app.poll();
+        app
     }
 
     fn s(&self) -> f32 {
@@ -362,45 +460,266 @@ impl App {
         }
     }
 
+    // ---- datos
+
+    fn installed(&self) -> bool {
+        self.aes.iter().any(|a| a.here())
+    }
+
+    /// Las versiones abiertas que estorban para `action`.
+    fn blocked(&self, action: Action) -> Vec<&str> {
+        self.aes.iter().filter(|a| a.open && if action == Action::Install { a.chosen } else { a.here() }).map(|a| a.ver.as_str()).collect()
+    }
+
+    /// Mira qué After Effects están abiertos; devuelve si algo cambió.
+    fn poll(&mut self) -> bool {
+        let running = if REHEARSAL { vec![] } else { ae_running() };
+        let mut changed = false;
+        for a in &mut self.aes {
+            let open = is_open(&a.plug, &running);
+            changed |= open != a.open;
+            a.open = open;
+        }
+        changed
+    }
+
+    /// Lo que hará el botón principal al instalar.
+    fn verb(&self) -> &'static str {
+        let chosen = || self.aes.iter().filter(|a| a.chosen);
+        if chosen().count() == 0 || chosen().any(|a| !a.here()) {
+            "Install"
+        } else if chosen().all(|a| a.state == State::Current) {
+            "Reinstall"
+        } else {
+            "Update"
+        }
+    }
+
+    /// Lo que escribe la barra.
+    fn command(&self) -> String {
+        match (self.screen, self.action) {
+            (Screen::Home, _) if self.aes.is_empty() => "After Effects was not found".into(),
+            (Screen::Home, _) if !self.aes.iter().any(|a| a.chosen) => "Pick a version of After Effects".into(),
+            (Screen::Home, _) => format!("{} AeConsole", self.verb()),
+            (Screen::Confirm, _) => "Uninstall AeConsole?".into(),
+            (Screen::Working, Action::Install) => "Installing AeConsole".into(),
+            (Screen::Working, Action::Uninstall) => "Uninstalling AeConsole".into(),
+            (Screen::Done, Action::Install) => "AeConsole is installed".into(),
+            (Screen::Done, Action::Uninstall) => "AeConsole is uninstalled".into(),
+            (Screen::Failed, _) => "Something went wrong".into(),
+        }
+    }
+
+    fn status(&self, a: &Ae) -> (&'static str, theme::Rgb) {
+        let t = &self.t;
+        match (a.result, self.action) {
+            (Some(false), _) => return ("Not changed", t.red),
+            (Some(true), Action::Install) => return ("Installed", t.green),
+            (Some(true), Action::Uninstall) => return ("Removed", t.subtext),
+            _ => {}
+        }
+        let part = if self.screen == Screen::Home || self.action == Action::Install && self.screen != Screen::Confirm { a.chosen } else { a.here() };
+        match self.screen {
+            Screen::Working if part => ("Waiting", t.overlay),
+            Screen::Home | Screen::Confirm if a.open && part => ("Open now", t.peach),
+            _ if !part && a.here() => ("Left as it is", t.overlay),
+            Screen::Home if !part => ("Skipped", t.overlay),
+            Screen::Home if a.state == State::Other => ("Will be updated", t.subtext),
+            Screen::Home if a.state == State::Current => ("Up to date", t.subtext),
+            _ if a.here() => ("Installed", t.subtext),
+            _ => ("Not installed", t.overlay),
+        }
+    }
+
+    // ---- acciones
+
     fn start(&mut self, action: Action) {
-        if self.ae_open || self.aes.is_empty() {
+        self.poll();
+        let aes: Vec<_> = self
+            .aes
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| if action == Action::Install { a.chosen } else { a.here() })
+            .map(|(i, a)| (i, a.ver.clone(), a.plug.clone()))
+            .collect();
+        if aes.is_empty() || !self.blocked(action).is_empty() {
             return;
         }
-        self.action = action;
-        self.screen = Screen::Working;
-        self.bar = 0.0;
-        self.prog = Default::default();
-        let plan = Plan {
-            action,
-            aes: self.aes.iter().map(|a| (a.ver.clone(), a.plug.clone())).collect(),
-            fx: self.fx.clone(),
-            disable_fx: self.disable_fx,
-            backup: self.backup.clone(),
-            vendors: self.vendors_dir.clone(),
+        self.begin(action);
+        let steps: Vec<Step> = if REHEARSAL {
+            let mut v: Vec<Step> = aes.into_iter().map(|(i, ..)| Box::new(move || Some((Row::Ae(i), Ok(())))) as Step).collect();
+            v.push(Box::new(|| Some((Row::Fx, Ok(())))));
+            v
+        } else {
+            let fx = if self.disable_fx { self.fx.clone() } else { vec![] };
+            steps(Plan { action, aes, fx, backup: self.backup.clone(), vendors: self.vendors_dir.clone() })
         };
         let prog = self.prog.clone();
-        std::thread::spawn(move || run(plan, prog));
-        unsafe {
-            SetTimer(Some(self.hwnd), TIMER_ANIM, 12, None);
+        std::thread::spawn(move || run(steps, prog));
+    }
+
+    fn begin(&mut self, action: Action) {
+        self.action = action;
+        self.screen = Screen::Working;
+        self.prog = Default::default();
+        self.seen = 0;
+        self.bar = 0.0;
+        self.fx_result = None;
+        self.problem.clear();
+        self.focus = None;
+        for a in &mut self.aes {
+            a.result = None;
+        }
+    }
+
+    /// Avanza la animación `dt` segundos; devuelve si hay que volver a dibujar.
+    fn tick(&mut self, dt: f32) -> bool {
+        let mut moved = false;
+        self.clock += dt;
+        // el nombre se escribe al abrir y después lo hace la barra
+        let full = NAME.len() as f32;
+        if self.name < full {
+            self.name = if self.motion { ((self.clock - 0.12).max(0.0) / 0.055).min(full) } else { full };
+            moved = true;
+        }
+        let want: Vec<char> = self.command().chars().collect();
+        while self.typed != want && (!self.motion || self.clock >= self.next_key) {
+            if want.starts_with(&self.typed) {
+                self.typed.push(want[self.typed.len()]);
+                self.next_key = self.clock.max(self.next_key) + 0.022;
+            } else {
+                self.typed.pop();
+                self.next_key = self.clock.max(self.next_key) + 0.010;
+            }
+            self.typed_at = self.clock;
+            moved = true;
+        }
+        let blink = ((self.clock - self.typed_at) / 0.53) as u32 % 2 == 0;
+        moved |= blink != self.blink;
+        self.blink = blink;
+
+        if self.screen == Screen::Working {
+            let (target, finished, news) = {
+                let p = self.prog.lock().unwrap();
+                (p.done, p.finished, p.log[self.seen..].to_vec())
+            };
+            self.seen += news.len();
+            for (row, r) in news {
+                let ok = r.is_ok();
+                match row {
+                    Row::Ae(i) => {
+                        self.aes[i].result = Some(ok);
+                        if ok {
+                            self.aes[i].flash = 1.0;
+                            self.aes[i].state = if self.action == Action::Install { State::Current } else { State::Absent };
+                        }
+                    }
+                    Row::Fx => self.fx_result = Some(ok && self.fx_result != Some(false)),
+                    Row::Logos => {}
+                }
+                if let (Err(e), true) = (r, self.problem.is_empty()) {
+                    self.problem = e;
+                }
+                // cada paso empuja el `>` del logo
+                self.push_speed += if self.motion { 16.0 } else { 0.0 };
+            }
+            self.bar += (target - self.bar) * (dt * 14.0).min(1.0);
+            if finished && target - self.bar < 0.01 {
+                self.bar = 1.0;
+                self.screen = if self.problem.is_empty() { Screen::Done } else { Screen::Failed };
+            }
+            moved = true;
+        }
+        let ease = |v: &mut f32, to: f32, k: f32| {
+            if *v == to {
+                return false;
+            }
+            *v += (to - *v) * (dt * k).min(1.0);
+            if (to - *v).abs() < 0.004 {
+                *v = to;
+            }
+            true
+        };
+        moved |= ease(&mut self.morph, (self.screen == Screen::Done) as u32 as f32, if self.motion { 11.0 } else { 1e6 });
+        for a in &mut self.aes {
+            moved |= ease(&mut a.flash, 0.0, 4.0);
+        }
+        if self.push != 0.0 || self.push_speed != 0.0 {
+            for _ in 0..4 {
+                self.push_speed += (-self.push * 380.0 - self.push_speed * 17.0) * dt / 4.0;
+                self.push += self.push_speed * dt / 4.0;
+            }
+            if self.push.abs() < 0.004 && self.push_speed.abs() < 0.05 {
+                (self.push, self.push_speed) = (0.0, 0.0);
+            }
+            moved = true;
+        }
+        if self.clock - self.polled > 0.5 {
+            self.polled = self.clock;
+            if self.screen != Screen::Working {
+                moved |= self.poll();
+            }
+        }
+        moved
+    }
+
+    fn act(&mut self, a: Act) {
+        match a {
+            Act::Close => unsafe {
+                if self.screen != Screen::Working {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+            },
+            Act::Minimize => unsafe {
+                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+            },
+            Act::Toggle(i) => self.aes[i].chosen = !self.aes[i].chosen,
+            Act::ToggleFx => self.disable_fx = !self.disable_fx,
+            Act::Install => self.start(Action::Install),
+            Act::Uninstall => self.start(Action::Uninstall),
+            Act::AskUninstall => {
+                self.screen = Screen::Confirm;
+                self.focus = None;
+            }
+            Act::Back => {
+                self.screen = Screen::Home;
+                self.focus = None;
+            }
+            // el explorador abre el navegador sin los permisos de administrador del setup
+            Act::Open(url) => {
+                let _ = std::process::Command::new("explorer").arg(url).spawn();
+            }
         }
         self.invalidate();
     }
 
-    /// Animación de la barra; devuelve si sigue.
-    fn tick(&mut self) -> bool {
-        let (target, finished) = {
-            let p = self.prog.lock().unwrap();
-            (p.done, p.finished)
-        };
-        self.bar += (target - self.bar) * 0.22;
-        if finished && (target - self.bar).abs() < 0.01 {
-            self.bar = 1.0;
-            self.screen = Screen::Done;
-            self.invalidate();
-            return false;
+    fn key(&mut self, k: VIRTUAL_KEY, shift: bool) {
+        let n = self.regions.len();
+        let focused = self.focus.and_then(|i| self.regions.get(i)).map(|r| r.1);
+        match k {
+            VK_ESCAPE => self.act(if self.screen == Screen::Confirm { Act::Back } else { Act::Close }),
+            VK_TAB | VK_DOWN | VK_UP if n > 0 => {
+                let back = k == VK_UP || shift;
+                self.focus = Some(match self.focus {
+                    None => if back { n - 1 } else { 0 },
+                    Some(i) => (i + if back { n - 1 } else { 1 }) % n,
+                });
+                self.invalidate();
+            }
+            VK_SPACE => {
+                if let Some(a) = focused {
+                    self.act(a);
+                }
+            }
+            VK_RETURN => match (focused, self.screen) {
+                // en una fila, Enter instala, como en la consola
+                (Some(a), _) if !matches!(a, Act::Toggle(_) | Act::ToggleFx) => self.act(a),
+                (_, Screen::Home) => self.act(Act::Install),
+                (_, Screen::Done) => self.act(Act::Close),
+                _ => {}
+            },
+            _ => {}
         }
-        self.invalidate();
-        true
     }
 
     // ---- dibujo
@@ -423,7 +742,6 @@ impl App {
                 };
                 self.rt = self.g.d2d.CreateHwndRenderTarget(&props, &hp).ok();
             }
-            self.logos.clear();
         }
         let Some(rt) = self.rt.clone() else { return };
         unsafe { rt.BeginDraw() };
@@ -437,21 +755,42 @@ impl App {
         }
     }
 
-    fn button(&mut self, p: &Painter, r: D2D_RECT_F, label: &str, primary: bool, enabled: bool, a: Act) {
-        let t = &self.t;
-        let f = &self.g.f;
-        let hot = enabled && inside(&r, self.mouse.0, self.mouse.1);
-        let alpha = if enabled { 1.0 } else { 0.4 };
-        if primary {
-            p.fill(r, 8.0, t.accent, if hot { 0.88 * alpha } else { alpha });
-        } else {
-            p.fill(r, 8.0, if hot { t.surface1 } else { t.surface0 }, alpha);
+    /// Apunta una zona que se puede pulsar; dice si el ratón o el teclado están en ella.
+    fn region(&mut self, p: &Painter, r: D2D_RECT_F, rad: f32, a: Act) -> bool {
+        self.regions.push((r, a));
+        let focused = self.focus == Some(self.regions.len() - 1);
+        if focused {
+            p.stroke(rect(r.left - 3.0, r.top - 3.0, r.right + 3.0, r.bottom + 3.0), rad + 3.0, self.t.accent, 0.9, 1.5);
         }
-        let c = if primary { on(t.accent) } else { t.text };
-        let w = self.g.width_sp(&label.to_uppercase(), &f.btn, 1.0);
-        p.caps(label, &f.btn, (r.left + r.right - w) / 2.0, r.top, r.bottom - r.top, c, alpha, 1.0);
-        if enabled {
-            self.regions.push((r, a));
+        focused || inside(&r, self.mouse.0, self.mouse.1)
+    }
+
+    /// Botón pegado a la derecha en `right`; devuelve dónde empieza.
+    fn button(&mut self, p: &Painter, right: f32, top: f32, label: &str, primary: bool, enabled: bool, a: Act) -> f32 {
+        let w = self.g.width_sp(&label.to_uppercase(), &self.g.f.btn, 1.0);
+        let r = rect(right - (w + 44.0).max(if primary { 124.0 } else { 0.0 }), top, right, top + 36.0);
+        let hot = enabled && self.region(p, r, 9.0, a);
+        let t = &self.t;
+        let alpha = if enabled { 1.0 } else { 0.4 };
+        if primary && enabled {
+            p.fill(r, 9.0, t.accent.mix(t.text, if hot { 0.25 } else { 0.0 }), 1.0);
+        } else if primary || hot {
+            p.fill(r, 9.0, t.surface0, if primary { 0.7 } else { 1.0 });
+        }
+        let c = if primary && enabled { on(t.accent) } else { t.text };
+        p.caps(label, &self.g.f.btn, (r.left + r.right - w) / 2.0, r.top, r.bottom - r.top, c, alpha, 1.0);
+        r.left
+    }
+
+    /// Casilla de una fila.
+    fn check(&self, p: &Painter, right: f32, cy: f32, on_: bool) {
+        let t = &self.t;
+        let r = rect(right - 16.0, cy - 8.0, right, cy + 8.0);
+        if on_ {
+            p.fill(r, 5.0, t.accent, 1.0);
+            p.text("\u{E73E}", &self.g.f.icon_sm, r, on(t.accent), 1.0, Align::Center);
+        } else {
+            p.stroke(r, 5.0, t.overlay, 0.8, 1.2);
         }
     }
 
@@ -463,206 +802,219 @@ impl App {
         let g = unsafe { &*g };
         let f = &g.f;
         let p = Painter::new(rt, g);
-        p.clear(t.base);
+        let (x, right, h) = (PAD, W - PAD, self.h);
+        p.clear(t.crust);
+        self.glow(&p);
 
-        // ---- barra de título
-        p.fill(rect(0.0, 0.0, W, TITLE), 0.0, t.mantle, 1.0);
-        p.line(0.0, TITLE - 0.5, W, TITLE - 0.5, t.surface0, 1.0, 1.0);
-        p.fill(rect(18.0, 15.0, 32.0, 29.0), 4.0, t.accent, 1.0);
-        p.text(">", &f.mono_sm, rect(18.0, 15.0, 32.0, 29.0), on(t.accent), 1.0, Align::Center);
-        let w = p.caps("AeConsole", &f.cap_lg, 42.0, 0.0, TITLE, t.text, 1.0, 1.2);
-        p.caps("Setup", &f.cap_lg, 42.0 + w + 8.0, 0.0, TITLE, t.overlay, 1.0, 1.2);
-        p.text(&format!("v{VERSION}"), &f.mono_sm, rect(W - 110.0, 0.0, W - 48.0, TITLE), t.overlay, 1.0, Align::Right);
-        let cr = rect(W - 40.0, 10.0, W - 14.0, 34.0);
-        let hot = inside(&cr, self.mouse.0, self.mouse.1);
-        if self.screen != Screen::Working {
-            if hot {
-                p.fill(cr, 6.0, t.red, 0.85);
-            }
-            p.text("\u{E8BB}", &f.icon_sm, cr, if hot { on(t.red) } else { t.subtext }, 1.0, Align::Center);
-            self.regions.push((cr, Act::Close));
+        // ---- el nombre
+        let done = self.screen == Screen::Done;
+        let cy = 98.0;
+        mark::draw(&p, x + 37.0, cy, 74.0, &t, self.morph, self.push);
+        let nx = x + 90.0;
+        let k = self.name as usize;
+        // el espacio entre letras del nombre
+        let sp = -0.4;
+        p.caps(&NAME[..k], &self.big, nx, cy - 36.0, 72.0, t.text, 1.0, sp);
+        let full = NAME.len();
+        let cx = nx + if k == 0 { 0.0 } else { g.width_sp(&NAME[..k], &self.big, sp) + 7.0 };
+        if self.name < full as f32 {
+            p.fill(rect(cx, cy - 21.0, cx + 13.0, cy + 21.0), 3.0, t.accent, 1.0);
         }
 
-        let x = PAD;
-        let right = W - PAD;
-        let mut y = TITLE + 24.0;
-        let foot = H - PAD - 34.0;
+        // ---- la consola
+        let panel = rect(x, PANEL, right, h - 104.0);
+        for i in 0..5 {
+            let e = 3.0 * (i + 1) as f32;
+            p.fill(rect(panel.left - e, panel.top - e + 7.0, panel.right + e, panel.bottom + e + 7.0), 13.0 + e, t.crust.mix(theme::Rgb(0.0, 0.0, 0.0), 0.7), if t.base.luma() < 0.5 { 0.10 } else { 0.022 });
+        }
+        p.fill(panel, 13.0, t.base, 1.0);
+        let bar = rect(x, PANEL, right, PANEL + BAR);
+        let line: String = self.typed.iter().collect();
+        let lc = if self.screen == Screen::Failed { t.red } else { t.text };
+        let glyph = if done { "\u{E73E}" } else if self.screen == Screen::Failed { "\u{E7BA}" } else { "\u{E76C}" };
+        p.text(glyph, &f.icon, rect(x + 14.0, bar.top, x + 34.0, bar.bottom), if done { t.green } else if self.screen == Screen::Failed { t.red } else { t.accent }, 1.0, Align::Center);
+        p.text(&line, &self.line, rect(x + 42.0, bar.top, right - 90.0, bar.bottom), lc, 1.0, Align::Left);
+        let blocked = !self.blocked(if self.screen == Screen::Confirm { Action::Uninstall } else { Action::Install }).is_empty();
+        let ready = self.screen == Screen::Home && !blocked && self.aes.iter().any(|a| a.chosen);
+        if self.blink && !done && self.name >= full as f32 {
+            let c = x + 42.0 + g.width(&line, &self.line) + 2.0;
+            p.fill(rect(c, bar.top + 14.0, c + 2.0, bar.bottom - 14.0), 1.0, t.accent, 1.0);
+        }
+        if self.screen == Screen::Working {
+            p.text(&format!("{}%", (self.bar * 100.0).round()), &f.mono, rect(right - 90.0, bar.top, right - 18.0, bar.bottom), t.subtext, 1.0, Align::Right);
+        } else if ready {
+            let kr = rect(right - 60.0, bar.top + 14.0, right - 14.0, bar.bottom - 14.0);
+            p.fill(kr, 5.0, t.surface0, 1.0);
+            p.text("Enter", &f.mono_sm, kr, t.subtext, 1.0, Align::Center);
+        }
+        p.line(x + 1.0, bar.bottom, right - 1.0, bar.bottom, t.surface0, 1.0, 1.0);
+        if matches!(self.screen, Screen::Working | Screen::Done | Screen::Failed) {
+            let c = if self.screen == Screen::Failed { t.red } else { t.accent.mix(t.green, self.morph) };
+            p.fill(rect(x + 1.0, bar.bottom - 1.0, x + 1.0 + (right - x - 2.0) * self.bar.clamp(0.0, 1.0), bar.bottom + 1.0), 1.0, c, 1.0);
+        }
 
+        // ---- cada After Effects
+        let mut y = bar.bottom + 8.0;
+        let w = p.caps("After Effects", &f.cap, x + 14.0, y, 20.0, t.overlay, 1.0, 1.2);
+        if !self.aes.is_empty() {
+            p.text(&self.aes.len().to_string(), &f.mono_sm, rect(x + w + 19.0, y, x + w + 50.0, y + 20.0), t.overlay, 0.7, Align::Left);
+        } else {
+            p.text("Install After Effects first, then open this setup again.", &f.row, rect(x + 14.0, y + 24.0, right - 14.0, y + 24.0 + ROW), t.subtext, 1.0, Align::Left);
+        }
+        y += 24.0;
+        let home = self.screen == Screen::Home;
+        for i in 0..self.aes.len() {
+            let r = rect(x + 6.0, y + 1.0, right - 6.0, y + ROW - 1.0);
+            let hot = home && self.region(&p, r, 7.0, Act::Toggle(i));
+            let a = &self.aes[i];
+            if hot {
+                p.fill(r, 7.0, t.accent, 0.14);
+            }
+            if a.flash > 0.0 {
+                p.fill(r, 7.0, if self.action == Action::Install { t.green } else { t.subtext }, 0.22 * a.flash);
+            }
+            let (word, tone) = self.status(a);
+            let quiet = home && !a.chosen || matches!(self.screen, Screen::Working | Screen::Done | Screen::Failed) && a.result.is_none() && word != "Waiting";
+            let alpha = if quiet { 0.5 } else { 1.0 };
+            let badge = vendor::Vendor { slug: "aftereffects".into(), mono: String::new(), name: String::new() };
+            vendor::draw(&p, g, None, &badge, rect(r.left + 8.0, r.top, r.left + 28.0, r.bottom), t.accent, t.text, alpha);
+            p.text(&format!("After Effects {}", a.ver), &f.query, rect(r.left + 38.0, r.top, r.right - 160.0, r.bottom), t.text, alpha, Align::Left);
+            let mut rx = r.right - 10.0;
+            let mid = (r.top + r.bottom) / 2.0;
+            if home {
+                self.check(&p, rx, mid, a.chosen);
+                rx -= 26.0;
+            } else if let Some(ok) = a.result {
+                p.text(if ok { "\u{E73E}" } else { "\u{E711}" }, &f.icon, rect(rx - 16.0, r.top, rx, r.bottom), if ok { t.green } else { t.red }, 1.0, Align::Center);
+                rx -= 26.0;
+            }
+            p.text(word, &f.row, rect(rx - 160.0, r.top, rx, r.bottom), tone, 1.0, Align::Right);
+            y += ROW;
+        }
+        if self.aes.is_empty() {
+            y += ROW;
+        }
+
+        // ---- FXConsole
+        if !self.fx.is_empty() {
+            y += 6.0;
+            p.caps("FXConsole", &f.cap, x + 14.0, y, 20.0, t.overlay, 1.0, 1.2);
+            y += 24.0;
+            let r = rect(x + 6.0, y, right - 6.0, y + 42.0);
+            if home && self.region(&p, r, 7.0, Act::ToggleFx) {
+                p.fill(r, 7.0, t.accent, 0.14);
+            }
+            let removing = self.screen == Screen::Confirm || !home && self.action == Action::Uninstall;
+            let alpha = if self.disable_fx || removing { 1.0 } else { 0.6 };
+            let badge = vendor::Vendor { slug: "videocopilot".into(), mono: "FX".into(), name: String::new() };
+            vendor::draw(&p, g, None, &badge, rect(r.left + 8.0, r.top, r.left + 28.0, r.bottom), t.peach, t.text, alpha);
+            let (a, b) = if removing {
+                ("Bring FXConsole back", "If this setup set it aside")
+            } else {
+                ("Set FXConsole aside", "Kept in Documents. Uninstalling AeConsole brings it back")
+            };
+            p.text(a, &f.query, rect(r.left + 38.0, r.top + 3.0, r.right - 60.0, r.top + 22.0), t.text, alpha, Align::Left);
+            p.text(b, &f.small, rect(r.left + 38.0, r.top + 21.0, r.right - 60.0, r.bottom - 4.0), t.overlay, 1.0, Align::Left);
+            let mid = (r.top + r.bottom) / 2.0;
+            if home {
+                self.check(&p, r.right - 10.0, mid, self.disable_fx);
+            } else if let Some(ok) = self.fx_result {
+                p.text(if ok { "\u{E73E}" } else { "\u{E711}" }, &f.icon, rect(r.right - 26.0, r.top, r.right - 10.0, r.bottom), if ok { t.green } else { t.red }, 1.0, Align::Center);
+            }
+        }
+        p.stroke(panel, 13.0, t.surface1, 0.8, 1.0);
+
+        // ---- qué pasa, en una línea
+        let my = panel.bottom + 14.0;
+        let mr = rect(x + 2.0, my, right, my + 20.0);
+        let open = listed(&self.blocked(if self.screen == Screen::Confirm { Action::Uninstall } else { Action::Install }));
         match self.screen {
+            Screen::Home | Screen::Confirm if blocked => p.text(&format!("Save your work and close After Effects {open} to continue."), &f.row_med, mr, t.peach, 1.0, Align::Left),
+            Screen::Home if self.aes.is_empty() => {}
+            Screen::Home if !self.aes.iter().any(|a| a.chosen) => p.text("Click a version to choose it.", &f.row, mr, t.subtext, 1.0, Align::Left),
+            Screen::Home if self.verb() == "Reinstall" => p.text("This version is already installed. Reinstall it if something is wrong.", &f.row, mr, t.subtext, 1.0, Align::Left),
+            Screen::Home if self.aes.len() > 1 => p.text("Click a version to leave it out.", &f.row, mr, t.subtext, 1.0, Align::Left),
+            Screen::Confirm => p.text("Your settings, favorites and aliases stay on this computer.", &f.row, mr, t.subtext, 1.0, Align::Left),
+            Screen::Done if self.action == Action::Install => {
+                let s = "Open After Effects and press";
+                p.text(s, &f.row, mr, t.subtext, 1.0, Align::Left);
+                let kx = mr.left + g.width(s, &f.row) + 8.0;
+                let kw = g.width(&self.hotkey, &f.mono) + 14.0;
+                p.fill(rect(kx, my, kx + kw, my + 20.0), 5.0, t.surface0, 1.0);
+                p.text(&self.hotkey, &f.mono, rect(kx, my, kx + kw, my + 20.0), t.text, 1.0, Align::Center);
+            }
+            Screen::Failed => p.text(&self.problem.clone(), &f.row, mr, t.red, 1.0, Align::Left),
+            _ => {}
+        }
+
+        // ---- botones
+        let top = h - 24.0 - 36.0;
+        match self.screen {
+            Screen::Home if self.aes.is_empty() => {
+                self.button(&p, right, top, "Close", true, true, Act::Close);
+            }
             Screen::Home => {
-                let (title, sub) = if self.aes.is_empty() {
-                    ("After Effects not found", "No After Effects version was found in Program Files\\Adobe.")
-                } else if self.installed {
-                    ("Update AeConsole", if LOGOS.is_empty() { "Replaces the plugin in every After Effects version." } else { "Replaces the plugin in every After Effects version and refreshes the logos." })
-                } else {
-                    ("Install AeConsole", "Search effects, presets and commands, and export frames, from one bar.")
-                };
-                p.caps(title, &f.title, x, y, 26.0, t.text, 1.0, 1.0);
-                y += 28.0;
-                p.text(sub, &f.small, rect(x, y, right, y + 18.0), t.subtext, 1.0, Align::Left);
-                y += 34.0;
-
-                // versiones de AE
-                let w = p.caps("After Effects", &f.cap, x, y, 14.0, t.overlay, 1.0, 1.2);
-                p.text(&self.aes.len().to_string(), &f.mono_sm, rect(x + w + 4.0, y, x + w + 30.0, y + 14.0), t.overlay, 0.6, Align::Left);
-                y += 20.0;
-                let mut cx = x;
-                for a in &self.aes {
-                    let has = a.plug.join("AeConsole.aex").exists();
-                    let label = a.ver.clone();
-                    let tw = g.width(&label, &f.mono) + 34.0;
-                    let r = rect(cx, y, cx + tw, y + 28.0);
-                    p.fill(r, 7.0, t.mantle, 1.0);
-                    p.stroke(r, 7.0, t.surface0, 1.0, 1.0);
-                    p.text(if has { "\u{E73E}" } else { "\u{E710}" }, &f.icon_sm, rect(cx + 8.0, y, cx + 22.0, y + 28.0), if has { t.green } else { t.accent }, 1.0, Align::Center);
-                    p.text(&label, &f.mono, rect(cx + 24.0, y, r.right - 6.0, y + 28.0), t.text, 1.0, Align::Left);
-                    cx += tw + 8.0;
-                }
-                y += 42.0;
-
-                // logos incluidos (ninguno si se compiló sin la carpeta vendors)
-                if !LOGOS.is_empty() {
-                let w = p.caps("Vendor logos", &f.cap, x, y, 14.0, t.overlay, 1.0, 1.2);
-                p.text(&LOGOS.len().to_string(), &f.mono_sm, rect(x + w + 4.0, y, x + w + 30.0, y + 14.0), t.overlay, 0.6, Align::Left);
-                y += 20.0;
-                let palette = [t.accent, t.green, t.peach, t.yellow, t.red];
-                let mut lx = x;
-                for v in &self.shown {
-                    if lx + 30.0 > right + 0.5 {
-                        lx = x;
-                        y += 36.0;
-                    }
-                    let r = rect(lx, y, lx + 30.0, y + 30.0);
-                    p.fill(r, 7.0, t.mantle, 1.0);
-                    p.stroke(r, 7.0, t.surface0, 1.0, 1.0);
-                    let c = vendor::color(&v.slug, &palette);
-                    vendor::draw(&p, g, Some(&mut self.logos), v, r, c, t.text, 1.0);
-                    lx += 36.0;
-                }
-                y += 46.0;
-                }
-
-                // FXConsole
-                if !self.fx.is_empty() {
-                    let sw = rect(x, y + 3.0, x + 30.0, y + 21.0);
-                    if self.disable_fx {
-                        p.fill(sw, 9.0, t.accent, 1.0);
-                        p.circle(x + 21.0, y + 12.0, 6.0, on(t.accent), 1.0);
-                    } else {
-                        p.fill(sw, 9.0, t.surface1, 1.0);
-                        p.circle(x + 9.0, y + 12.0, 6.0, t.subtext, 1.0);
-                    }
-                    p.text("Disable FXConsole", &f.row_med, rect(x + 42.0, y - 2.0, right, y + 14.0), t.text, 1.0, Align::Left);
-                    p.text("Moved to Documents\\FXConsole-backup. Uninstalling puts it back.", &f.small, rect(x + 42.0, y + 13.0, right, y + 29.0), t.overlay, 1.0, Align::Left);
-                    self.regions.push((rect(x - 4.0, y - 4.0, right, y + 30.0), Act::ToggleFx));
-                }
-
-                // aviso de AE abierto
-                if self.ae_open {
-                    let r = rect(x, foot - 48.0, right, foot - 12.0);
-                    p.fill(r, 8.0, t.peach, 0.14);
-                    p.stroke(r, 8.0, t.peach, 0.5, 1.0);
-                    p.text("\u{E7BA}", &f.icon, rect(r.left + 8.0, r.top, r.left + 32.0, r.bottom), t.peach, 1.0, Align::Center);
-                    p.text("After Effects is open. Save your work and close it to continue.", &f.small_med, rect(r.left + 36.0, r.top, r.right - 8.0, r.bottom), t.text, 1.0, Align::Left);
-                }
-
-                // botones
-                let can = !self.ae_open && !self.aes.is_empty();
-                let main = rect(right - 120.0, foot, right, foot + 34.0);
-                self.button(&p, main, if self.installed { "Update" } else { "Install" }, true, can, Act::Install);
-                if self.installed {
-                    self.button(&p, rect(main.left - 128.0, foot, main.left - 8.0, foot + 34.0), "Uninstall", false, can, Act::Uninstall);
-                }
-                self.button(&p, rect(x, foot, x + 96.0, foot + 34.0), "Cancel", false, true, Act::Close);
-            }
-            Screen::Working | Screen::Done => {
-                let prog = self.prog.lock().unwrap();
-                let errors = prog.log.iter().filter(|l| !l.0).count();
-                let done = self.screen == Screen::Done;
-                let title = match (done, self.action, errors) {
-                    (false, Action::Install, _) => if self.installed { "Updating…" } else { "Installing…" },
-                    (false, Action::Uninstall, _) => "Uninstalling…",
-                    (true, _, e) if e > 0 => "Finished with problems",
-                    (true, Action::Install, _) => if self.installed { "AeConsole is up to date" } else { "AeConsole is installed" },
-                    (true, Action::Uninstall, _) => "AeConsole was removed",
-                };
-                if done {
-                    let (c, glyph) = if errors > 0 { (t.red, "\u{E711}") } else { (t.green, "\u{E73E}") };
-                    p.circle(x + 22.0, y + 22.0, 22.0, c, 0.16);
-                    p.text(glyph, &f.icon_xl, rect(x, y, x + 44.0, y + 44.0), c, 1.0, Align::Center);
-                    p.caps(title, &f.title, x + 60.0, y + 2.0, 24.0, t.text, 1.0, 1.0);
-                    let sub = if errors > 0 {
-                        format!("{errors} step(s) failed. Close After Effects and run the setup again.")
-                    } else if self.action == Action::Install {
-                        String::new()
-                    } else {
-                        "Your settings stay in %APPDATA%\\AeConsole.".into()
-                    };
-                    if self.action == Action::Install && errors == 0 {
-                        // "Open After Effects and press [Ctrl+Space]"
-                        let a = "Open After Effects and press";
-                        let aw = g.width(a, &f.small);
-                        p.text(a, &f.small, rect(x + 60.0, y + 26.0, x + 60.0 + aw + 2.0, y + 44.0), t.subtext, 1.0, Align::Left);
-                        let kw = g.width(&self.hotkey, &f.mono_sm) + 12.0;
-                        let kx = x + 60.0 + aw + 6.0;
-                        p.fill(rect(kx, y + 27.0, kx + kw, y + 43.0), 4.0, t.surface0, 1.0);
-                        p.text(&self.hotkey, &f.mono_sm, rect(kx, y + 27.0, kx + kw, y + 43.0), t.text, 1.0, Align::Center);
-                    } else {
-                        p.text(&sub, &f.small, rect(x + 60.0, y + 26.0, right, y + 44.0), t.subtext, 1.0, Align::Left);
-                    }
-                    y += 62.0;
-                } else {
-                    p.caps(title, &f.title, x, y, 26.0, t.text, 1.0, 1.0);
-                    y += 36.0;
-                    let track = rect(x, y, right, y + 6.0);
-                    p.fill(track, 3.0, t.surface0, 1.0);
-                    let fw = (right - x) * self.bar.clamp(0.0, 1.0);
-                    if fw > 1.0 {
-                        p.fill(rect(x, y, x + fw.max(6.0), y + 6.0), 3.0, t.accent, 1.0);
-                    }
-                    y += 14.0;
-                    p.text(&prog.step, &f.small, rect(x, y, right, y + 18.0), t.overlay, 1.0, Align::Left);
-                    y += 30.0;
-                }
-                // lista de pasos
-                let list = rect(x, y, right, foot - 12.0);
-                p.fill(list, 8.0, t.mantle, 1.0);
-                p.stroke(list, 8.0, t.surface0, 1.0, 1.0);
-                p.clip(rect(list.left + 1.0, list.top + 1.0, list.right - 1.0, list.bottom - 1.0));
-                let rows = ((list.bottom - list.top - 12.0) / 22.0).floor().max(1.0) as usize;
-                let start = prog.log.len().saturating_sub(rows);
-                let mut ly = list.top + 6.0;
-                for (ok, msg) in &prog.log[start..] {
-                    let c = if *ok { t.green } else { t.red };
-                    p.text(if *ok { "\u{E73E}" } else { "\u{E711}" }, &f.icon_sm, rect(list.left + 10.0, ly, list.left + 26.0, ly + 22.0), c, 1.0, Align::Center);
-                    p.text(msg, &f.row, rect(list.left + 34.0, ly, list.right - 10.0, ly + 22.0), if *ok { t.text } else { t.red }, 1.0, Align::Left);
-                    ly += 22.0;
-                }
-                p.unclip();
-                drop(prog);
-                if done {
-                    self.button(&p, rect(right - 120.0, foot, right, foot + 34.0), "Finish", true, true, Act::Close);
-                    if self.action == Action::Install && errors == 0 && !LOGOS.is_empty() {
-                        self.button(&p, rect(right - 248.0, foot, right - 128.0, foot + 34.0), "Logos folder", false, true, Act::Uninstall);
-                    }
+                let l = self.button(&p, right, top, self.verb(), true, ready, Act::Install);
+                if self.installed() {
+                    self.button(&p, l - 8.0, top, "Uninstall", false, true, Act::AskUninstall);
                 }
             }
+            Screen::Confirm => {
+                let l = self.button(&p, right, top, "Uninstall", true, !blocked, Act::Uninstall);
+                self.button(&p, l - 8.0, top, "Back", false, true, Act::Back);
+            }
+            Screen::Working => {}
+            Screen::Done => {
+                self.button(&p, right, top, "Close", true, true, Act::Close);
+            }
+            Screen::Failed => {
+                let again = if self.action == Action::Install { Act::Install } else { Act::Uninstall };
+                let l = self.button(&p, right, top, "Try again", true, true, again);
+                self.button(&p, l - 8.0, top, "Close", false, true, Act::Close);
+            }
+        }
+
+        // ---- autor y controles de la ventana
+        let aw = g.width("xjuanfxx", &f.small);
+        let ar = rect(x - 4.0, top + 6.0, x + aw + 8.0, top + 30.0);
+        let hot = self.region(&p, ar, 6.0, Act::Open(AUTHOR));
+        p.text("xjuanfxx", &f.small, rect(x + 2.0, ar.top, x + aw + 12.0, ar.bottom), if hot { t.text } else { t.overlay }, 1.0, Align::Left);
+        p.text(&format!("Setup {VERSION}"), &f.mono_sm, rect(x + 2.0, 14.0, x + 160.0, 38.0), t.overlay, 1.0, Align::Left);
+        let gr = rect(W - 146.0, 14.0, W - 88.0, 38.0);
+        let hot = self.region(&p, gr, 7.0, Act::Open(REPO));
+        p.fill(gr, 7.0, if hot { t.surface1 } else { t.surface0 }, 0.9);
+        p.text("GitHub", &f.small, gr, if hot { t.text } else { t.subtext }, 1.0, Align::Center);
+        for (a, l, icon) in [(Act::Minimize, W - 76.0, "\u{E921}"), (Act::Close, W - 44.0, "\u{E8BB}")] {
+            if a == Act::Close && self.screen == Screen::Working {
+                continue;
+            }
+            let r = rect(l, 12.0, l + 28.0, 40.0);
+            let hot = self.region(&p, r, 7.0, a);
+            if hot {
+                p.fill(r, 7.0, if a == Act::Close { t.red } else { t.surface0 }, if a == Act::Close { 0.9 } else { 1.0 });
+            }
+            p.text(icon, &f.icon_sm, r, if hot && a == Act::Close { on(t.red) } else { t.subtext }, 1.0, Align::Center);
         }
     }
 
-    fn act(&mut self, a: Act) {
-        match a {
-            Act::Close => unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            },
-            Act::ToggleFx => self.disable_fx = !self.disable_fx,
-            Act::Install => self.start(Action::Install),
-            Act::Uninstall if self.screen == Screen::Done => {
-                let _ = std::process::Command::new("explorer").arg(&self.vendors_dir).spawn();
+    /// Luz del color del tema detrás del nombre.
+    fn glow(&self, p: &Painter) {
+        let c = self.t.accent.mix(self.t.green, self.morph);
+        // más viva que el color del tema: tan tenue se vería gris
+        let l = c.luma();
+        let c = theme::Rgb(l, l, l).mix(c, 1.5);
+        let stops: Vec<_> = (0..=8)
+            .map(|i| {
+                let u = i as f32 / 8.0;
+                D2D1_GRADIENT_STOP { position: u, color: col(c, 0.30 * (1.0 - u * u * (3.0 - 2.0 * u))) }
+            })
+            .collect();
+        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: v2(W * 0.42, 84.0), gradientOriginOffset: v2(0.0, 0.0), radiusX: 400.0, radiusY: 210.0 };
+        unsafe {
+            if let Ok(b) = p.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|s| p.rt.CreateRadialGradientBrush(&props, None, &s)) {
+                p.rt.FillRectangle(&rect(0.0, 0.0, W, self.h), &b);
             }
-            Act::Uninstall => self.start(Action::Uninstall),
         }
-        self.invalidate();
     }
 }
 
@@ -679,14 +1031,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
+        // la ventana se arrastra desde arriba, menos donde hay botones
         WM_NCHITTEST => {
             let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
             let _ = ScreenToClient(hwnd, &mut pt);
-            if (pt.y as f32 / s) < TITLE && (pt.x as f32 / s) < W - 48.0 {
-                LRESULT(HTCAPTION as isize)
-            } else {
-                LRESULT(HTCLIENT as isize)
-            }
+            let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
+            let free = with(|a| !a.regions.iter().any(|(r, _)| inside(r, x, y))).unwrap_or(false);
+            LRESULT(if free && y < PANEL { HTCAPTION } else { HTCLIENT } as isize)
         }
         WM_MOUSEMOVE => {
             with(|a| {
@@ -705,55 +1056,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let act = with(|a| a.regions.iter().rev().find(|(r, _)| inside(r, lo, hi)).map(|(_, x)| x.clone())).flatten();
-            if let Some(x) = act {
-                with(|a| a.act(x));
-            }
+            with(|a| {
+                a.focus = None;
+                if let Some(x) = a.regions.iter().rev().find(|(r, _)| inside(r, lo, hi)).map(|r| r.1) {
+                    a.act(x)
+                }
+            });
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            match VIRTUAL_KEY(wp.0 as u16) {
-                VK_ESCAPE => {
-                    with(|a| {
-                        if a.screen != Screen::Working {
-                            a.act(Act::Close)
-                        }
-                    });
-                }
-                VK_RETURN => {
-                    with(|a| match a.screen {
-                        Screen::Home => a.act(Act::Install),
-                        Screen::Done => a.act(Act::Close),
-                        _ => {}
-                    });
-                }
-                _ => {}
-            }
+            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            with(|a| a.key(VIRTUAL_KEY(wp.0 as u16), shift));
             LRESULT(0)
         }
         WM_TIMER => {
-            match wp.0 {
-                TIMER_ANIM => {
-                    if !with(|a| a.tick()).unwrap_or(false) {
-                        let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+            LAST.with(|l| {
+                let dt = l.replace(Instant::now()).elapsed().as_secs_f32().min(0.05);
+                with(|a| {
+                    // fundido de entrada
+                    if a.clock < 0.3 {
+                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), ((a.clock / 0.18).min(1.0) * 255.0) as u8, LWA_ALPHA);
                     }
-                }
-                TIMER_POLL => {
-                    with(|a| {
-                        // fundido de entrada
-                        let k = (a.opened.elapsed().as_secs_f32() / 0.18).min(1.0);
-                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), (k * 255.0) as u8, LWA_ALPHA);
-                        if a.screen == Screen::Home {
-                            let open = ae_running();
-                            if open != a.ae_open {
-                                a.ae_open = open;
-                                a.invalidate();
-                            }
-                        }
-                    });
-                }
-                _ => {}
-            }
+                    if a.tick(dt) {
+                        a.invalidate();
+                    }
+                });
+            });
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -779,38 +1107,90 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+thread_local! {
+    static LAST: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+}
+
 fn set_chrome(hwnd: HWND, t: &Theme) {
     unsafe {
         let round: u32 = 2;
         let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(33), &round as *const _ as *const _, 4);
-        let c: u32 = t.surface0.to_colorref();
+        let c: u32 = t.surface1.to_colorref();
         let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(34), &c as *const _ as *const _, 4);
-        let dark: u32 = (t.base.luma() < 0.5) as u32;
+        let dark: u32 = (t.crust.luma() < 0.5) as u32;
         let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(20), &dark as *const _ as *const _, 4);
     }
 }
 
-/// `AeConsole-Setup.exe --render <png> <home|working|done>`: imagen de la ventana (para revisar el diseño).
-fn render(out: &str, screen: &str) {
+/// `AeConsole-Setup.exe --render <png> <estado> [tema]`: imagen de la ventana (para revisar el diseño).
+/// Con el estado `film`, `<png>` es una carpeta: la instalación entera, 30 imágenes por segundo.
+fn render(out: &str, screen: &str, theme_id: Option<&String>) {
+    let mut app = App::new(192.0);
+    if let Some(id) = theme_id {
+        app.t = resolve_theme(id);
+    }
+    let settle = |a: &mut App, secs: f32| (0..(secs * 60.0) as u32).for_each(|_| _ = a.tick(1.0 / 60.0));
+    if screen == "film" {
+        app.motion = true;
+        let _ = fs::create_dir_all(out);
+        let n = app.aes.len();
+        for i in 0..(7.6 * 30.0) as usize {
+            let at = i as f32 / 30.0;
+            if at >= 2.0 && app.screen == Screen::Home {
+                app.begin(Action::Install);
+            }
+            let k = ((at - 2.35) / 0.42).floor();
+            if app.screen == Screen::Working && k >= 0.0 {
+                let mut p = app.prog.lock().unwrap();
+                while p.log.len() <= (k as usize).min(n) {
+                    let row = if p.log.len() < n { Row::Ae(p.log.len()) } else { Row::Fx };
+                    p.log.push((row, Ok(())));
+                }
+                p.done = p.log.len() as f32 / (n + 1) as f32;
+                p.finished = k as usize > n;
+            }
+            app.tick(1.0 / 60.0);
+            app.tick(1.0 / 60.0);
+            save(&mut app, &format!("{out}/{i:04}.png"));
+        }
+        return;
+    }
+    match screen {
+        "update" | "confirm" => app.aes.iter_mut().for_each(|a| a.state = State::Other),
+        "current" => app.aes.iter_mut().for_each(|a| a.state = State::Current),
+        "aeopen" => app.aes.iter_mut().take(1).for_each(|a| a.open = true),
+        "skip" => app.aes.iter_mut().take(1).for_each(|a| a.chosen = false),
+        "none" => app.aes.clear(),
+        _ => {}
+    }
+    match screen {
+        "confirm" => app.screen = Screen::Confirm,
+        "working" | "done" | "failed" => {
+            app.begin(Action::Install);
+            let mut p = app.prog.lock().unwrap();
+            p.log.push((Row::Ae(0), Ok(())));
+            p.done = 0.5;
+            if screen != "working" {
+                p.log.push((Row::Ae(1), if screen == "done" { Ok(()) } else { Err("After Effects 2026: Access is denied. (os error 5)".into()) }));
+                p.log.push((Row::Ae(2), Ok(())));
+                p.log.push((Row::Fx, Ok(())));
+                p.done = 1.0;
+                p.finished = true;
+            }
+        }
+        "focus" => app.focus = Some(1),
+        _ => {}
+    }
+    app.polled = f32::MAX;
+    settle(&mut app, 3.0);
+    app.blink = true;
+    save(&mut app, out);
+}
+
+fn save(app: &mut App, out: &str) {
     use windows::Win32::Graphics::Imaging::*;
     unsafe {
-        let mut app = App::new(HWND::default(), 192.0);
-        match screen {
-            "working" | "done" => {
-                app.screen = if screen == "done" { Screen::Done } else { Screen::Working };
-                let mut p = app.prog.lock().unwrap();
-                for a in &app.aes {
-                    p.log.push((true, format!("After Effects {}", a.ver)));
-                }
-                p.log.push((true, format!("{} vendor logos", LOGOS.len())));
-                p.step = format!("{} vendor logos", LOGOS.len());
-                drop(p);
-                app.bar = 0.62;
-            }
-            "aeopen" => app.ae_open = true,
-            _ => app.ae_open = false,
-        }
-        let (pw, ph) = ((W * 2.0) as u32, (H * 2.0) as u32);
+        let (pw, ph) = ((W * 2.0) as u32, (app.h * 2.0) as u32);
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
         let bmp = wic.CreateBitmap(pw, ph, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).unwrap();
         let props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -842,7 +1222,7 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let args: Vec<String> = std::env::args().collect();
         if args.len() >= 4 && args[1] == "--render" {
-            render(&args[2], &args[3]);
+            render(&args[2], &args[3], args.get(4));
             return;
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -869,16 +1249,18 @@ fn main() {
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         let dpi = dx as f32;
         let s = dpi / 96.0;
-        let (w, h) = ((W * s) as i32, (H * s) as i32);
+        let mut app = App::new(dpi);
+        let (w, h) = ((W * s) as i32, (app.h * s) as i32);
         let wa = mi.rcWork;
         let x = wa.left + (wa.right - wa.left - w) / 2;
         let y = wa.top + (wa.bottom - wa.top - h) / 2;
         let hwnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED, w!("AeConsoleSetup"), w!("AeConsole Setup"), WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU, x, y, w, h, None, None, Some(inst), None).unwrap();
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
-        let app = App::new(hwnd, dpi);
+        app.hwnd = hwnd;
         set_chrome(hwnd, &app.t);
         APP.with(|a| *a.borrow_mut() = Some(app));
-        SetTimer(Some(hwnd), TIMER_POLL, 16, None);
+        LAST.with(|l| l.set(Instant::now()));
+        SetTimer(Some(hwnd), TIMER, 16, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let mut msg = MSG::default();
@@ -889,5 +1271,60 @@ fn main() {
         // Direct2D falla si se libera cuando el proceso ya se está cerrando
         APP.with(|a| a.borrow_mut().take());
         let _ = fs::remove_dir_all(settings::dir());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn play(plan: Plan) -> Vec<(Row, Result<(), String>)> {
+        steps(plan).into_iter().filter_map(|s| s()).collect()
+    }
+
+    /// Instalar en una de dos versiones, y desinstalar: cada archivo queda donde estaba.
+    #[test]
+    fn installs_and_puts_everything_back() {
+        let dir = std::env::temp_dir().join(format!("aeconsole-setup-test-{}", std::process::id()));
+        let plug = |v: &str| dir.join(v).join("Plug-ins");
+        for v in ["2025", "2026"] {
+            fs::create_dir_all(plug(v).join("VideoCopilot")).unwrap();
+            fs::write(plug(v).join("VideoCopilot/FXConsole.aex"), v).unwrap();
+        }
+        let fx: Vec<_> = ["2025", "2026"].iter().map(|v| plug(v).join("VideoCopilot").join("FXConsole.aex")).collect();
+        let plan = |action| Plan { action, aes: vec![(1, "2026".into(), plug("2026"))], fx: fx.clone(), backup: dir.join("backup"), vendors: dir.join("vendors") };
+
+        let log = play(plan(Action::Install));
+        assert!(log.iter().all(|l| l.1.is_ok()), "{log:?}");
+        assert_eq!(log[0].0, Row::Ae(1));
+        assert!(Ae::new("2026".into(), plug("2026")).state == State::Current);
+        assert!(Ae::new("2025".into(), plug("2025")).state == State::Absent);
+        // solo se aparta el FXConsole de la versión elegida
+        assert!(!fx[1].exists() && fx[0].exists());
+        assert_eq!(fs::read_to_string(dir.join("backup/2026/FXConsole.aex")).unwrap(), "2026");
+        assert_eq!(fs::read_dir(dir.join("vendors")).map(|d| d.count()).unwrap_or(0), LOGOS.len());
+
+        let log = play(plan(Action::Uninstall));
+        assert!(log.iter().all(|l| l.1.is_ok()) && log.len() == 2, "{log:?}");
+        assert!(!plug("2026").join("AeConsole.aex").exists());
+        assert_eq!(fs::read_to_string(&fx[1]).unwrap(), "2026");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_copy_is_reported() {
+        let log = play(Plan { action: Action::Install, aes: vec![(0, "2026".into(), PathBuf::from(r"Z:\no\existe"))], fx: vec![], backup: PathBuf::new(), vendors: std::env::temp_dir().join("aeconsole-setup-test-v") });
+        assert!(log[0].1.as_ref().unwrap_err().starts_with("After Effects 2026:"));
+        let _ = fs::remove_dir_all(std::env::temp_dir().join("aeconsole-setup-test-v"));
+    }
+
+    #[test]
+    fn only_the_open_version_blocks() {
+        let plug = |v: &str| PathBuf::from(format!(r"C:\Program Files\Adobe\Adobe After Effects {v}\Support Files\Plug-ins"));
+        let running = [Some(PathBuf::from(r"c:\program files\adobe\Adobe After Effects 2026\Support Files"))];
+        assert!(is_open(&plug("2026"), &running) && !is_open(&plug("2025"), &running));
+        // si no se sabe cuál está abierto, estorban todos
+        assert!(is_open(&plug("2025"), &[None]));
+        assert_eq!(listed(&["2024", "2026", "2027"]), "2024, 2026 and 2027");
     }
 }
