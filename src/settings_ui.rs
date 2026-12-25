@@ -2,25 +2,16 @@
 //! No tienen ventana propia: se dibujan dentro de la consola cuando está en modo ajustes
 //! (hilo de la interfaz, modo inmediato con zonas de clic).
 
-use crate::gfx::{inside, on, rect, Align, Gfx, Painter};
+use crate::gfx::{inside, on, rect, Align, Canvas, Gfx, Painter, Rect};
+use crate::keys;
+use crate::plat::{self, Win};
 use crate::settings::{self, Settings};
-use crate::theme::Theme;
-use crate::ui::{self, gfx, resolve_theme, set_border, theme_list};
 use crate::shared;
+use crate::theme::Theme;
+use crate::ui::{self, gfx, resolve_theme, theme_list};
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Com::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const W: f32 = 600.0;
 pub const H: f32 = 520.0;
@@ -67,13 +58,13 @@ enum Act {
 }
 
 struct SUi {
-    hwnd: HWND,
+    win: Win,
     g: Rc<Gfx>,
     dpi: f32,
     tab: usize,
     st: Arc<Settings>,
     theme: Theme,
-    regions: Vec<(D2D_RECT_F, Act)>,
+    regions: Vec<(Rect, Act)>,
     mouse: (f32, f32),
     rec: Option<Rec>,
     scroll: f32,
@@ -90,17 +81,17 @@ fn with<R>(f: impl FnOnce(&mut SUi) -> R) -> Option<R> {
     SUI.with(|u| u.try_borrow_mut().ok().and_then(|mut u| u.as_mut().map(f)))
 }
 
-fn hwnd() -> Option<HWND> {
-    with(|u| u.hwnd)
+fn win() -> Option<Win> {
+    with(|u| u.win)
 }
 
 // ---------------------------------------------------------------------------------------------
 // API (hilo de la interfaz; la consola llama a esto)
 
-/// Entra en modo ajustes dentro de la ventana `hwnd` de la consola.
-pub fn enter(hwnd: HWND, dpi: f32, tab: Option<usize>) {
+/// Entra en modo ajustes dentro de la ventana de la consola.
+pub fn enter(win: Win, dpi: f32, tab: Option<usize>) {
     if with(|u| {
-        u.hwnd = hwnd;
+        u.win = win;
         u.dpi = dpi;
         if let Some(t) = tab {
             u.tab = t;
@@ -114,17 +105,15 @@ pub fn enter(hwnd: HWND, dpi: f32, tab: Option<usize>) {
     }
     let st = shared().settings.clone();
     let theme = resolve_theme(&st.theme, &st);
-    SUI.with(|u| *u.borrow_mut() = Some(SUi::new(hwnd, dpi, tab.unwrap_or(0), st, theme)));
+    SUI.with(|u| *u.borrow_mut() = Some(SUi::new(win, dpi, tab.unwrap_or(0), st, theme)));
 }
 
 pub fn leave() {
     SUI.with(|u| {
         if let Ok(mut u) = u.try_borrow_mut() {
             if let Some(x) = u.as_ref() {
-                unsafe {
-                    let _ = KillTimer(Some(x.hwnd), TIMER_NOTE);
-                    let _ = KillTimer(Some(x.hwnd), TIMER_TAB);
-                }
+                x.win.kill_timer(TIMER_NOTE);
+                x.win.kill_timer(TIMER_TAB);
             }
             *u = None;
         }
@@ -135,7 +124,7 @@ pub fn active() -> bool {
     with(|_| ()).is_some()
 }
 
-pub fn paint(rt: &ID2D1RenderTarget) {
+pub fn paint(rt: &Canvas) {
     with(|u| u.paint_into(rt));
 }
 
@@ -163,11 +152,12 @@ pub fn click(x: f32, y: f32) {
     }
 }
 
+/// `d`: muescas de la rueda, positivo hacia arriba.
 pub fn wheel(d: f32) {
     with(|u| {
         let view = H - (TITLE + 66.0) - 8.0;
         let max = (u.content_h - view).max(0.0);
-        u.scroll = (u.scroll - d / 120.0 * LISTROW * 2.0).clamp(0.0, max);
+        u.scroll = (u.scroll - d * LISTROW * 2.0).clamp(0.0, max);
         u.invalidate();
     });
 }
@@ -177,13 +167,13 @@ pub fn key(vk: u16) -> bool {
     if record_key(vk) {
         return true;
     }
-    let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
-    match VIRTUAL_KEY(vk) {
-        VK_ESCAPE | VK_BACK => perform(Act::Back),
-        VK_TAB if down(VK_CONTROL) => {
+    let m = plat::mods();
+    match vk {
+        keys::ESCAPE | keys::BACK => perform(Act::Back),
+        keys::TAB if m.ctrl => {
             let t = with(|u| u.tab).unwrap_or(0);
             let n = TABS.len();
-            perform(Act::Tab(if down(VK_SHIFT) { (t + n - 1) % n } else { (t + 1) % n }));
+            perform(Act::Tab(if m.shift { (t + n - 1) % n } else { (t + 1) % n }));
         }
         _ => return false,
     }
@@ -205,16 +195,12 @@ pub fn timer(id: usize) {
             })
             .unwrap_or(true);
             if done {
-                with(|u| unsafe {
-                    let _ = KillTimer(Some(u.hwnd), TIMER_TAB);
-                });
+                with(|u| u.win.kill_timer(TIMER_TAB));
             }
         }
         TIMER_NOTE => {
             with(|u| {
-                unsafe {
-                    let _ = KillTimer(Some(u.hwnd), TIMER_NOTE);
-                }
+                u.win.kill_timer(TIMER_NOTE);
                 u.note = None;
                 u.invalidate();
             });
@@ -228,10 +214,8 @@ fn modal<R>(f: impl FnOnce() -> R) -> R {
     ui::MODAL.store(true, std::sync::atomic::Ordering::Relaxed);
     let r = f();
     ui::MODAL.store(false, std::sync::atomic::Ordering::Relaxed);
-    if let Some(h) = hwnd() {
-        unsafe {
-            let _ = SetForegroundWindow(h);
-        }
+    if let Some(w) = win() {
+        w.focus();
     }
     r
 }
@@ -245,9 +229,9 @@ pub fn refresh() {
 }
 
 impl SUi {
-    fn new(hwnd: HWND, dpi: f32, tab: usize, st: Arc<Settings>, theme: Theme) -> SUi {
+    fn new(win: Win, dpi: f32, tab: usize, st: Arc<Settings>, theme: Theme) -> SUi {
         SUi {
-            hwnd,
+            win,
             g: gfx(),
             dpi,
             tab,
@@ -266,15 +250,13 @@ impl SUi {
     fn reload(&mut self) {
         self.st = shared().settings.clone();
         self.theme = resolve_theme(&self.st.theme, &self.st);
-        if !self.hwnd.0.is_null() {
-            set_border(self.hwnd, &self.theme, 2);
+        if !self.win.is_none() {
+            self.win.look(&self.theme);
         }
     }
 
     fn invalidate(&self) {
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
+        self.win.invalidate();
     }
 
     /// Cambia los ajustes, los guarda y avisa al resto.
@@ -286,9 +268,7 @@ impl SUi {
 
     fn set_note(&mut self, m: impl Into<String>, err: bool) {
         self.note = Some((m.into(), err));
-        unsafe {
-            SetTimer(Some(self.hwnd), TIMER_NOTE, 3000, None);
-        }
+        self.win.timer(TIMER_NOTE, 3000);
     }
 }
 
@@ -302,9 +282,7 @@ fn perform(a: Act) {
                 u.tab = i;
                 u.scroll = 0.0;
                 u.rec = None;
-                unsafe {
-                    SetTimer(Some(u.hwnd), TIMER_TAB, 8, None);
-                }
+                u.win.timer(TIMER_TAB, 8);
             });
         }
         Act::Back => ui::settings_back(),
@@ -379,23 +357,23 @@ fn perform(a: Act) {
             let _ = std::fs::create_dir_all(&d);
             let fx = shared().effects.clone();
             crate::vendor::write_detected(&fx);
-            let _ = std::process::Command::new("explorer").arg(&d).spawn();
+            plat::open_path(&d);
         }
         Act::ChangeFolder => {
-            if let Some(p) = modal(|| folder_dialog(hwnd())) {
+            if let Some(p) = modal(|| plat::folder_dialog(win())) {
                 with(|u| u.change(|s| s.capture_folder = p.display().to_string()));
             }
         }
         Act::OpenFolder => crate::capture::open_folder(),
         Act::Export => {
-            if let Some(p) = modal(|| save_dialog(hwnd(), "AeConsole settings.json", &[("Settings", "*.json")])) {
+            if let Some(p) = modal(|| plat::save_dialog(win(), "AeConsole settings.json", &[("Settings", "json")])) {
                 let st = shared().settings.clone();
                 let ok = serde_json::to_string_pretty(&*st).ok().and_then(|j| std::fs::write(&p, j).ok()).is_some();
                 with(|u| u.set_note(if ok { format!("Exported to {}", p.display()) } else { "Could not write the file".into() }, !ok));
             }
         }
         Act::Import => {
-            if let Some(p) = modal(|| open_dialog(hwnd(), &[("Settings", "*.json")])) {
+            if let Some(p) = modal(|| plat::open_dialog(win(), &[("Settings", "json")])) {
                 match std::fs::read(&p).ok().and_then(|t| settings::from_json(&t).ok()) {
                     Some(new) => {
                         with(|u| {
@@ -410,13 +388,13 @@ fn perform(a: Act) {
             }
         }
         Act::Reset => {
-            let yes = modal(|| unsafe {
-                MessageBoxW(
-                    hwnd(),
-                    w!("Reset every AeConsole setting, alias, shortcut and favorite to the defaults?\n\nThis cannot be undone (export your settings first if you want a backup)."),
-                    w!("Reset settings"),
-                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-                ) == IDYES
+            let owner = win().unwrap_or_default();
+            let yes = modal(|| {
+                plat::confirm(
+                    owner,
+                    "Reset settings",
+                    "Reset every AeConsole setting, alias, shortcut and favorite to the defaults?\n\nThis cannot be undone (export your settings first if you want a backup).",
+                )
             });
             if yes {
                 with(|u| {
@@ -431,28 +409,26 @@ fn perform(a: Act) {
 
 fn record_key(vk: u16) -> bool {
     let Some(r) = with(|u| u.rec).flatten() else { return false };
-    let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
-    let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
-    let mods = ctrl || shift || alt;
-    match VIRTUAL_KEY(vk) {
-        VK_ESCAPE if !mods => {
+    let m = plat::mods();
+    match vk {
+        keys::ESCAPE if !m.any() => {
             with(|u| u.rec = None);
         }
-        VK_BACK | VK_DELETE if !mods && r == Rec::Frame => {
+        keys::BACK | keys::DELETE if !m.any() && r == Rec::Frame => {
             with(|u| {
                 u.rec = None;
                 u.change(|s| s.frame_hotkey.clear());
             });
         }
-        VK_SHIFT | VK_CONTROL | VK_MENU | VK_LSHIFT | VK_RSHIFT | VK_LCONTROL | VK_RCONTROL | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN => {}
+        _ if keys::is_modifier(vk) => {}
         _ => {
             if settings::key_name(vk).is_none() {
                 return true;
             }
-            let hk = settings::Hotkey { ctrl, shift, alt, vk };
+            let hk = settings::Hotkey::new(m, vk);
             let combo = settings::format_hotkey(hk);
             if !hk.usable() {
-                with(|u| u.set_note("Add Ctrl or Alt to that key (or use an F key)", true));
+                with(|u| u.set_note(settings::NEEDS_MOD, true));
                 with(|u| u.invalidate());
                 return true;
             }
@@ -490,19 +466,19 @@ struct Ctx<'a> {
     p: Painter<'a>,
     t: Theme,
     mouse: (f32, f32),
-    regions: Vec<(D2D_RECT_F, Act)>,
+    regions: Vec<(Rect, Act)>,
 }
 
 impl Ctx<'_> {
-    fn hot(&self, r: &D2D_RECT_F) -> bool {
+    fn hot(&self, r: &Rect) -> bool {
         inside(r, self.mouse.0, self.mouse.1)
     }
 
-    fn region(&mut self, r: D2D_RECT_F, a: Act) {
+    fn region(&mut self, r: Rect, a: Act) {
         self.regions.push((r, a));
     }
 
-    fn button(&mut self, r: D2D_RECT_F, label: &str, primary: bool, a: Act) {
+    fn button(&mut self, r: Rect, label: &str, primary: bool, a: Act) {
         let hot = self.hot(&r);
         let t = &self.t;
         let f = &self.p.g.f;
@@ -547,7 +523,7 @@ impl Ctx<'_> {
         self.p.text(val, &f.mono, r, t.text, 1.0, Align::Center);
     }
 
-    fn keyfield(&mut self, r: D2D_RECT_F, value: &str, recording: bool, a: Act) {
+    fn keyfield(&mut self, r: Rect, value: &str, recording: bool, a: Act) {
         let t = self.t.clone();
         let f = &self.p.g.f;
         let hot = self.hot(&r);
@@ -583,7 +559,7 @@ impl Ctx<'_> {
 }
 
 impl SUi {
-    fn paint_into(&mut self, rt: &ID2D1RenderTarget) {
+    fn paint_into(&mut self, rt: &Canvas) {
         let g = self.g.clone();
         let f = &g.f;
         let t = self.theme.clone();
@@ -635,10 +611,10 @@ impl SUi {
         let right = W - PADX;
         let (title, desc) = match self.tab {
             0 => ("General", "How the console opens and behaves."),
-            1 => ("Appearance", "Pick a theme. AeTint follows your AeTint palette and AE's brightness."),
-            2 => ("Favorites", "Shown first when the console opens. Add one in the console with Ctrl+F."),
-            3 => ("Aliases", "Jump straight to an item. Add one in the console with Ctrl+Enter."),
-            4 => ("Shortcuts", "Apply an item without opening the console. Add one with Ctrl+K."),
+            1 => ("Appearance", if ui::has_aetint() { "Pick a theme. AeTint follows your AeTint palette and AE's brightness." } else { "Pick a theme for the console and its settings." }),
+            2 => ("Favorites", concat!("Shown first when the console opens. Add one in the console with ", ctrl!("F"), ".")),
+            3 => ("Aliases", concat!("Jump straight to an item. Add one in the console with ", ctrl!("Enter"), ".")),
+            4 => ("Shortcuts", concat!("Apply an item without opening the console. Add one with ", ctrl!("K"), ".")),
             _ => ("Frame export", "Export the current comp frame with the camera button or a key."),
         };
         c.p.caps(title, &f.cap_lg, x, TITLE + 18.0, 18.0, t.text, 1.0, 1.2);
@@ -732,7 +708,7 @@ impl SUi {
             2 => {
                 let items = shared().items.clone();
                 if st.favorites.is_empty() {
-                    c.p.text("No favorites yet. Select an item in the console and press Ctrl+F.", &f.row, rect(x, top, right, top + 40.0), t.overlay, 1.0, Align::Left);
+                    c.p.text(concat!("No favorites yet. Select an item in the console and press ", ctrl!("F"), "."), &f.row, rect(x, top, right, top + 40.0), t.overlay, 1.0, Align::Left);
                 }
                 let view = rect(SIDE + 1.0, top - 2.0, W, H - 8.0);
                 c.p.clip(view);
@@ -912,63 +888,11 @@ impl SUi {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Diálogos de archivos (hilo de la interfaz, COM STA)
-
-fn filters(f: &[(&str, &str)]) -> (Vec<HSTRING>, Vec<COMDLG_FILTERSPEC>) {
-    let hs: Vec<HSTRING> = f.iter().flat_map(|(a, b)| [HSTRING::from(*a), HSTRING::from(*b)]).collect();
-    let specs = hs.chunks(2).map(|c| COMDLG_FILTERSPEC { pszName: PCWSTR(c[0].as_ptr()), pszSpec: PCWSTR(c[1].as_ptr()) }).collect();
-    (hs, specs)
-}
-
-unsafe fn result_path(item: IShellItem) -> Option<PathBuf> {
-    let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-    let s = p.to_string().ok();
-    CoTaskMemFree(Some(p.0 as *const _));
-    s.map(PathBuf::from)
-}
-
-pub fn save_dialog(owner: Option<HWND>, name: &str, f: &[(&str, &str)]) -> Option<PathBuf> {
-    unsafe {
-        let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let (_keep, specs) = filters(f);
-        let _ = d.SetFileTypes(&specs);
-        let ext = f.first().map(|x| x.1.trim_start_matches("*.")).unwrap_or("");
-        let _ = d.SetDefaultExtension(&HSTRING::from(ext));
-        let _ = d.SetFileName(&HSTRING::from(name));
-        let _ = d.SetOptions(d.GetOptions().unwrap_or_default() | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM);
-        d.Show(owner).ok()?;
-        result_path(d.GetResult().ok()?)
-    }
-}
-
-pub fn open_dialog(owner: Option<HWND>, f: &[(&str, &str)]) -> Option<PathBuf> {
-    unsafe {
-        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let (_keep, specs) = filters(f);
-        let _ = d.SetFileTypes(&specs);
-        let _ = d.SetOptions(d.GetOptions().unwrap_or_default() | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
-        d.Show(owner).ok()?;
-        result_path(d.GetResult().ok()?)
-    }
-}
-
-pub fn folder_dialog(owner: Option<HWND>) -> Option<PathBuf> {
-    unsafe {
-        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let _ = d.SetOptions(d.GetOptions().unwrap_or_default() | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-        d.Show(owner).ok()?;
-        result_path(d.GetResult().ok()?)
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-
 pub fn demo(out: &str, tab: &str) {
     let tab = TABS.iter().position(|(n, _)| n.to_lowercase().starts_with(&tab.to_lowercase())).unwrap_or(0);
     let st = shared().settings.clone();
     let theme = resolve_theme(&st.theme, &st);
-    let mut u = SUi::new(HWND::default(), 192.0, tab, st, theme);
+    let mut u = SUi::new(Win::default(), 192.0, tab, st, theme);
     let g = u.g.clone();
-    ui::save_png(|rt| u.paint_into(rt), &g, W, H, 192.0, out);
+    plat::save_png(|rt| u.paint_into(rt), &g, W, H, 192.0, out);
 }

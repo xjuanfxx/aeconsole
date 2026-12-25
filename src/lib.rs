@@ -1,15 +1,24 @@
-//! AeConsole: buscador rápido de efectos, presets y comandos para After Effects (Windows).
+//! AeConsole: buscador rápido de efectos, presets y comandos para After Effects (Windows y macOS).
 //!
 //! Cómo está montado:
-//! - Hilo principal de AE: un gancho de teclado (WH_KEYBOARD, solo de ese hilo) detecta el atajo
-//!   (Ctrl+Space por defecto) y un "idle hook" ejecuta los trabajos que tocan el proyecto (ExtendScript).
-//! - Hilo propio de la interfaz: la ventana de búsqueda (Direct2D/DirectWrite). Al tener su propia cola
-//!   de mensajes, AE nunca ve lo que se escribe en ella (no se disparan atajos de AE al teclear).
+//! - Hilo principal de AE: se miran sus teclas para detectar el atajo (Ctrl+Space por defecto) y un
+//!   "idle hook" ejecuta los trabajos que tocan el proyecto (ExtendScript).
+//! - Interfaz (ui.rs): la ventana de búsqueda, que se queda con las teclas mientras está abierta, así
+//!   que AE nunca ve lo que se escribe en ella (no se disparan atajos de AE al teclear). En Windows
+//!   tiene su propio hilo; en macOS las ventanas solo pueden estar en el principal.
+//! - Lo que cambia de un sistema a otro está en `plat`, `gfx` y `menu`.
 
+#[macro_use]
+mod keys;
 mod ae;
 mod capture;
+#[cfg(windows)]
+mod gfx;
+#[cfg(target_os = "macos")]
+#[path = "gfx_mac.rs"]
 mod gfx;
 mod menu;
+mod plat;
 mod search;
 mod settings;
 mod settings_ui;
@@ -17,16 +26,14 @@ mod theme;
 mod ui;
 mod vendor;
 
+use keys::Mods;
 use search::{Item, Kind};
 use settings::Settings;
 use std::collections::VecDeque;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
-use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, GetForegroundWindow, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, WH_KEYBOARD};
 
 /// Tamaño máximo del registro: al arrancar, si pasa de aquí, se guarda como aeconsole.old.log.
 const LOG_MAX: u64 = 512 * 1024;
@@ -128,19 +135,12 @@ pub fn push_job(j: Job) {
         q.push_back((j, std::time::Instant::now()));
     }
     ae::wake_main_thread();
-    // despierta el bucle de mensajes de AE para que llame a los idle hooks enseguida
-    let h = ae::cached_main_hwnd();
-    if !h.is_null() {
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(windows::Win32::Foundation::HWND(h)), 0 /* WM_NULL */, WPARAM(0), LPARAM(0));
-        }
-    }
+    plat::wake_ae();
 }
 
 // ---------------------------------------------------------------------------------------------
-// Atajo de teclado (gancho del hilo principal de AE)
+// Atajo de teclado (teclas del hilo principal de AE)
 
-static HOOK: AtomicIsize = AtomicIsize::new(0);
 static SWALLOW_UP: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Debug)]
@@ -150,16 +150,11 @@ enum Bind {
     Apply(String),
 }
 
-/// atajos empaquetados (tecla | ctrl<<16 | shift<<17 | alt<<18) → acción
+/// atajos empaquetados (tecla | ctrl<<16 | shift<<17 | alt<<18 | cmd<<19) → acción
 static BINDINGS: Mutex<Vec<(u32, Bind)>> = Mutex::new(Vec::new());
 
 pub fn pack(hk: settings::Hotkey) -> u32 {
-    hk.vk as u32 | (hk.ctrl as u32) << 16 | (hk.shift as u32) << 17 | (hk.alt as u32) << 18
-}
-
-fn pressed(vk: u32) -> u32 {
-    let down = |k: u16| unsafe { GetKeyState(k as i32) } < 0;
-    vk | (down(VK_CONTROL.0) as u32) << 16 | (down(VK_SHIFT.0) as u32) << 17 | (down(VK_MENU.0) as u32) << 18
+    hk.vk as u32 | (hk.ctrl as u32) << 16 | (hk.shift as u32) << 17 | (hk.alt as u32) << 18 | (hk.cmd as u32) << 19
 }
 
 /// Vuelve a leer los atajos de los ajustes (abrir consola, frame rápido y atajos por efecto).
@@ -178,9 +173,9 @@ pub fn apply_bindings(st: &Settings) {
     *BINDINGS.lock().unwrap_or_else(|e| e.into_inner()) = v;
 }
 
-/// ¿Esta tecla (con los modificadores pulsados ahora) es el atajo de abrir la consola?
-pub fn hotkey_matches(vk: u32) -> bool {
-    let p = pressed(vk);
+/// ¿Esta tecla, con estos modificadores, es el atajo de abrir la consola?
+pub fn hotkey_matches(vk: u16, m: Mods) -> bool {
+    let p = pack(settings::Hotkey::new(m, vk));
     BINDINGS.lock().map(|b| b.iter().any(|(k, a)| *k == p && matches!(a, Bind::Open))).unwrap_or(false)
 }
 
@@ -196,36 +191,29 @@ pub fn binding_owner(combo: &str) -> Option<String> {
     })
 }
 
-unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code == 0 {
-        let vk = wp.0 as u32;
-        let up = (lp.0 >> 31) & 1 == 1;
-        let repeat = (lp.0 >> 30) & 1 == 1;
-        if up {
-            if SWALLOW_UP.load(Ordering::Relaxed) == vk && vk != 0 {
-                SWALLOW_UP.store(0, Ordering::Relaxed);
-                return LRESULT(1);
+/// Una tecla que iba a AE (en su hilo principal). Devuelve si es nuestra: entonces AE no debe verla.
+pub fn on_ae_key(vk: u16, m: Mods, up: bool, repeat: bool) -> bool {
+    if up {
+        // si AE no vio la tecla al pulsarla, tampoco al soltarla
+        return vk != 0 && SWALLOW_UP.compare_exchange(vk as u32, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    }
+    if keys::is_modifier(vk) {
+        return false;
+    }
+    let p = pack(settings::Hotkey::new(m, vk));
+    let Some(a) = BINDINGS.lock().ok().and_then(|b| b.iter().find(|(k, _)| *k == p).map(|(_, a)| a.clone())) else { return false };
+    if !repeat {
+        match a {
+            Bind::Open => {
+                ui::remember_foreground();
+                push_job(Job::Open);
             }
-        } else if !matches!(vk, 0x10 | 0x11 | 0x12) {
-            let p = pressed(vk);
-            let act = BINDINGS.lock().ok().and_then(|b| b.iter().find(|(k, _)| *k == p).map(|(_, a)| a.clone()));
-            if let Some(a) = act {
-                if !repeat {
-                    match a {
-                        Bind::Open => {
-                            ui::remember_foreground(GetForegroundWindow());
-                            push_job(Job::Open);
-                        }
-                        Bind::Frame => push_job(Job::Capture(capture::Mode::Default)),
-                        Bind::Apply(key) => push_job(Job::Apply { key, adjustment: false }),
-                    }
-                }
-                SWALLOW_UP.store(vk, Ordering::Relaxed);
-                return LRESULT(1);
-            }
+            Bind::Frame => push_job(Job::Capture(capture::Mode::Default)),
+            Bind::Apply(key) => push_job(Job::Apply { key, adjustment: false }),
         }
     }
-    CallNextHookEx(None, code, wp, lp)
+    SWALLOW_UP.store(vk as u32, Ordering::Relaxed);
+    true
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -258,10 +246,6 @@ struct EffectCache {
     effects: Rows,
 }
 
-fn support_dir() -> Option<std::path::PathBuf> {
-    std::env::current_exe().ok()?.parent().map(|d| d.to_path_buf())
-}
-
 fn hash(v: impl std::hash::Hash) -> u64 {
     use std::hash::{DefaultHasher, Hasher};
     let mut h = DefaultHasher::new();
@@ -269,36 +253,45 @@ fn hash(v: impl std::hash::Hash) -> u64 {
     h.finish()
 }
 
-fn effect_cache_path() -> Option<std::path::PathBuf> {
-    Some(settings::dir().join(format!("effects-{:016x}.json", hash(support_dir()?))))
+fn effect_cache_path() -> Option<PathBuf> {
+    Some(settings::dir().join(format!("effects-{:016x}.json", hash(plat::support_dir()?))))
 }
 
-/// Resumen de los plugins instalados: nombre, tamaño y fecha de cada .aex (y de los accesos directos,
-/// que AE sigue), más la versión y el idioma de AE.
+/// Resumen de los plugins instalados: nombre, tamaño y fecha de cada uno (y, en Windows, de los
+/// accesos directos, que AE sigue), más la versión y el idioma de AE.
 fn plugins_stamp() -> Option<u64> {
-    // C:\Program Files\Common Files → C:\Program Files\Adobe\Common\Plug-ins (compartidos con Premiere)
-    let common = std::env::var_os("CommonProgramW6432").or_else(|| std::env::var_os("ProgramFiles")).map(|pf| {
-        let pf = std::path::PathBuf::from(pf);
-        let root = if pf.ends_with("Common Files") { pf.parent().map(|p| p.to_path_buf()).unwrap_or(pf) } else { pf };
-        root.join(r"Adobe\Common\Plug-ins")
-    });
-    Some(stamp(&support_dir()?, common.as_deref()))
+    let app = plat::support_dir()?;
+    Some(stamp(&plat::ae_files(&app), &plat::plugin_dirs(&app)))
 }
 
-fn stamp(app: &std::path::Path, common: Option<&std::path::Path>) -> u64 {
-    fn add(p: &std::path::Path, m: &std::fs::Metadata, out: &mut Vec<(String, u64, Option<std::time::SystemTime>)>) {
+fn stamp(files: &[PathBuf], dirs: &[PathBuf]) -> u64 {
+    type Found = Vec<(String, u64, Option<std::time::SystemTime>)>;
+    fn add(p: &Path, m: &std::fs::Metadata, out: &mut Found) {
         out.push((p.display().to_string(), m.len(), m.modified().ok()));
     }
-    fn scan(dir: &std::path::Path, depth: u32, out: &mut Vec<(String, u64, Option<std::time::SystemTime>)>) {
+    fn is(p: &Path, exts: &[&str]) -> bool {
+        p.extension().is_some_and(|x| exts.iter().any(|k| x.eq_ignore_ascii_case(k)))
+    }
+    fn scan(dir: &Path, depth: u32, out: &mut Found) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for e in rd.flatten() {
             let p = e.path();
             // el tipo ya viene con el listado; solo hay que preguntar por los enlaces
             if e.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && p.is_dir())) {
-                if depth < 12 {
+                let bundle = is(&p, &["plugin", "bundle"]);
+                if bundle {
+                    // en macOS un plugin es una carpeta: sus datos y su ejecutable dicen si cambió
+                    let bins = std::fs::read_dir(p.join("Contents/MacOS")).into_iter().flatten().flatten().map(|b| b.path());
+                    for f in bins.chain([p.join("Contents/Info.plist")]) {
+                        if let Ok(m) = std::fs::metadata(&f) {
+                            add(&f, &m, out);
+                        }
+                    }
+                }
+                if depth < 12 && !(bundle && cfg!(target_os = "macos")) {
                     scan(&p, depth + 1, out);
                 }
-            } else if p.extension().is_some_and(|x| ["aex", "lnk"].iter().any(|k| x.eq_ignore_ascii_case(k))) {
+            } else if is(&p, &["aex", "lnk"]) {
                 if let Ok(m) = e.metadata() {
                     add(&p, &m, out);
                 }
@@ -306,14 +299,13 @@ fn stamp(app: &std::path::Path, common: Option<&std::path::Path>) -> u64 {
         }
     }
     let mut v = vec![];
-    for f in ["AfterFX.exe", r"AMT\application.xml"] {
-        if let Ok(m) = std::fs::metadata(app.join(f)) {
-            add(&app.join(f), &m, &mut v);
+    for f in files {
+        if let Ok(m) = std::fs::metadata(f) {
+            add(f, &m, &mut v);
         }
     }
-    scan(&app.join("Plug-ins"), 0, &mut v);
-    if let Some(c) = common {
-        scan(c, 0, &mut v);
+    for d in dirs {
+        scan(d, 0, &mut v);
     }
     v.sort();
     hash(v)
@@ -340,20 +332,16 @@ fn load_effects() -> Rows {
 
 /// Busca los presets en disco. No usa ExtendScript, así que puede correr en cualquier hilo.
 fn load_presets(extra: &[String]) -> Vec<(String, String, String)> {
-    use windows::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
-    let mut roots: Vec<(std::path::PathBuf, &str)> = vec![];
-    // …\Adobe After Effects 2027\Support Files\AfterFX.exe
-    if let Some(app) = support_dir() {
+    let mut roots: Vec<(PathBuf, &str)> = vec![];
+    if let Some(app) = plat::support_dir() {
         roots.push((app.join("Presets"), "Presets"));
-        let docs = unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None).ok().and_then(|p| p.to_string().ok()) };
-        // "Adobe After Effects 2027" → Documentos\Adobe\After Effects 2027\User Presets
-        let year = app.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).and_then(|n| n.rsplit(' ').next());
-        if let (Some(docs), Some(year)) = (docs, year) {
-            roots.push((std::path::PathBuf::from(docs).join("Adobe").join(format!("After Effects {year}")).join("User Presets"), "User Presets"));
+        // "Adobe After Effects 2027" → Documentos/Adobe/After Effects 2027/User Presets
+        if let (Some(docs), Some(year)) = (plat::documents(), plat::ae_year()) {
+            roots.push((docs.join("Adobe").join(format!("After Effects {year}")).join("User Presets"), "User Presets"));
         }
     }
     for e in extra {
-        roots.push((std::path::PathBuf::from(e), "Presets"));
+        roots.push((PathBuf::from(e), "Presets"));
     }
     let mut out = vec![];
     for (root, label) in roots {
@@ -400,7 +388,7 @@ fn save_effect_cache(effects: &Rows, plugins: Option<u64>) {
     }
 }
 
-fn walk(root: &std::path::Path, dir: &std::path::Path, label: &str, out: &mut Vec<(String, String, String)>, depth: u32) {
+fn walk(root: &Path, dir: &Path, label: &str, out: &mut Vec<(String, String, String)>, depth: u32) {
     if depth > 8 {
         return;
     }
@@ -412,7 +400,7 @@ fn walk(root: &std::path::Path, dir: &std::path::Path, label: &str, out: &mut Ve
         } else if p.extension().map(|x| x.eq_ignore_ascii_case("ffx")).unwrap_or(false) {
             let name = p.file_stem().unwrap().to_string_lossy().into_owned();
             let rel = p.parent().and_then(|d| d.strip_prefix(root).ok()).map(|r| r.display().to_string()).unwrap_or_default();
-            let detail = if rel.is_empty() { label.to_string() } else { rel.replace('\\', " › ") };
+            let detail = if rel.is_empty() { label.to_string() } else { rel.replace(std::path::MAIN_SEPARATOR, " › ") };
             out.push((name, p.display().to_string(), detail));
         }
     }
@@ -444,7 +432,9 @@ pub fn build_items(effects: &[(String, String, String)], presets: &[(String, Str
     v.push(cmd("frame-folder", "Open frames folder", "Frame"));
     v.push(cmd("settings", "Settings", "AeConsole"));
     v.push(cmd("reload", "Reload effects & presets", "AeConsole"));
-    v.push(cmd(&format!("theme:{}", theme::AETINT_ID), "Theme: AeTint (follow live palette)", "Theme"));
+    if ui::has_aetint() {
+        v.push(cmd(&format!("theme:{}", theme::AETINT_ID), "Theme: AeTint (follow live palette)", "Theme"));
+    }
     for t in theme::builtin() {
         v.push(cmd(&format!("theme:{}", t.id), &format!("Theme: {}", t.name), "Theme"));
     }
@@ -629,7 +619,7 @@ fn run_jobs() {
                 ensure_loaded(false);
                 let ctx = query_context();
                 shared().ctx = ctx;
-                ui::show(ae::main_hwnd() as isize);
+                ui::show(plat::main_window());
             }
             Job::Apply { key, adjustment } => match apply(&key, adjustment) {
                 Ok(m) => {
@@ -662,9 +652,7 @@ static MENU_CMD: AtomicU32 = AtomicU32::new(0);
 static MENU_SETTINGS: AtomicU32 = AtomicU32::new(0);
 
 unsafe extern "C" fn idle_hook(_: *mut core::ffi::c_void, _: *mut core::ffi::c_void, max_sleep: *mut i32) -> ae::AErr {
-    if ae::cached_main_hwnd().is_null() {
-        ae::main_hwnd();
-    }
+    plat::on_idle();
     let _ = std::panic::catch_unwind(run_jobs);
     if !max_sleep.is_null() {
         // como mucho 40 ms entre llamadas, para que los atajos respondan rápido
@@ -676,7 +664,7 @@ unsafe extern "C" fn idle_hook(_: *mut core::ffi::c_void, _: *mut core::ffi::c_v
 
 unsafe extern "C" fn command_hook(_: *mut core::ffi::c_void, _: *mut core::ffi::c_void, cmd: ae::Command, _: u32, _: u8, handled: *mut u8) -> ae::AErr {
     if cmd as u32 == MENU_CMD.load(Ordering::Relaxed) && cmd != 0 {
-        ui::remember_foreground(GetForegroundWindow());
+        ui::remember_foreground();
         push_job(Job::Open);
         if !handled.is_null() {
             *handled = 1;
@@ -706,10 +694,7 @@ unsafe extern "C" fn update_menu_hook(_: *mut core::ffi::c_void, _: *mut core::f
 }
 
 unsafe extern "C" fn death_hook(_: *mut core::ffi::c_void, _: *mut core::ffi::c_void) -> ae::AErr {
-    let h = HOOK.swap(0, Ordering::Relaxed);
-    if h != 0 {
-        let _ = UnhookWindowsHookEx(HHOOK(h as *mut _));
-    }
+    plat::unhook_keys();
     ui::shutdown();
     0
 }
@@ -720,7 +705,7 @@ pub unsafe extern "C" fn EntryPointFunc(basic: *const ae::SPBasicSuite, major: i
     rotate_log();
     log(&format!("EntryPointFunc(basic={basic:p}, major={major}, minor={minor}, id={id})"));
     // AE 2027 puede llamar a la entrada con argumentos que no son los de un AEGP: no tocar nada que no sea válido
-    if !readable(basic as *const u8, std::mem::size_of::<ae::SPBasicSuite>()) || !executable((*basic).AcquireSuite as *const u8) {
+    if !plat::readable(basic as *const u8, std::mem::size_of::<ae::SPBasicSuite>()) || !plat::executable((*basic).AcquireSuite as *const u8) {
         log("argumentos no válidos: se ignora esta llamada");
         return 0;
     }
@@ -737,30 +722,6 @@ pub unsafe extern "C" fn EntryPointFunc(basic: *const ae::SPBasicSuite, major: i
 }
 
 static INITED: AtomicBool = AtomicBool::new(false);
-
-fn query(p: *const u8) -> Option<windows::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
-    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
-    if (p as usize) < 0x10000 {
-        return None;
-    }
-    let mut mbi = MEMORY_BASIC_INFORMATION::default();
-    let n = unsafe { VirtualQuery(Some(p as *const _), &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
-    (n != 0 && mbi.State == MEM_COMMIT).then_some(mbi)
-}
-
-/// La memoria [p, p+len) existe y se puede leer.
-fn readable(p: *const u8, len: usize) -> bool {
-    use windows::Win32::System::Memory::{PAGE_GUARD, PAGE_NOACCESS};
-    match query(p) {
-        Some(m) => m.Protect.0 & (PAGE_NOACCESS.0 | PAGE_GUARD.0) == 0 && (p as usize + len) <= m.BaseAddress as usize + m.RegionSize,
-        None => false,
-    }
-}
-
-fn executable(p: *const u8) -> bool {
-    use windows::Win32::System::Memory::{PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY};
-    query(p).map(|m| m.Protect.0 & (PAGE_EXECUTE.0 | PAGE_EXECUTE_READ.0 | PAGE_EXECUTE_READWRITE.0 | PAGE_EXECUTE_WRITECOPY.0) != 0).unwrap_or(false)
-}
 
 unsafe fn init(basic: *const ae::SPBasicSuite, id: i32) -> Result<(), String> {
     let reg: &ae::RegisterSuite5 = ae::acquire(basic, c"AEGP Register Suite", 6).ok_or("Register suite")?;
@@ -795,9 +756,7 @@ unsafe fn init(basic: *const ae::SPBasicSuite, id: i32) -> Result<(), String> {
     (reg.RegisterIdleHook)(id, idle_hook, std::ptr::null_mut());
     (reg.RegisterDeathHook)(id, death_hook, std::ptr::null_mut());
 
-    let h = SetWindowsHookExW(WH_KEYBOARD, Some(keyboard_hook), None, GetCurrentThreadId()).map_err(|e| format!("gancho de teclado: {e}"))?;
-    HOOK.store(h.0 as isize, Ordering::Relaxed);
-    Ok(())
+    plat::hook_keys()
 }
 
 #[cfg(test)]
@@ -807,23 +766,31 @@ mod tests {
     #[test]
     fn stamp_changes_only_with_plugins() {
         let dir = std::env::temp_dir().join(format!("aeconsole-stamp-{}", std::process::id()));
-        let app = dir.join("Support Files");
-        std::fs::create_dir_all(app.join(r"Plug-ins\Vendor")).unwrap();
+        let app = dir.join("app");
+        std::fs::create_dir_all(app.join("Plug-ins/Vendor")).unwrap();
         std::fs::create_dir_all(dir.join("Common")).unwrap();
-        std::fs::write(app.join(r"Plug-ins\Vendor\a.aex"), "1").unwrap();
-        let now = || stamp(&app, Some(&dir.join("Common")));
+        std::fs::write(app.join("Plug-ins/Vendor/a.aex"), "1").unwrap();
+        let now = || stamp(&[app.join("exe")], &[app.join("Plug-ins"), dir.join("Common")]);
         let first = now();
         assert_eq!(first, now());
-        std::fs::write(app.join(r"Plug-ins\Vendor\manual.pdf"), "x").unwrap();
+        std::fs::write(app.join("Plug-ins/Vendor/manual.pdf"), "x").unwrap();
         assert_eq!(first, now(), "lo que no es un plugin no cuenta");
-        std::fs::write(app.join(r"Plug-ins\Vendor\a.aex"), "22").unwrap();
+        std::fs::write(app.join("Plug-ins/Vendor/a.aex"), "22").unwrap();
         let updated = now();
         assert_ne!(first, updated, "un plugin actualizado");
-        std::fs::write(dir.join(r"Common\b.AEX"), "1").unwrap();
+        std::fs::write(dir.join("Common/b.AEX"), "1").unwrap();
         let added = now();
         assert_ne!(updated, added, "un plugin nuevo en la carpeta compartida");
-        std::fs::remove_file(dir.join(r"Common\b.AEX")).unwrap();
+        std::fs::remove_file(dir.join("Common/b.AEX")).unwrap();
         assert_eq!(updated, now(), "y al quitarlo");
+        // macOS: el plugin es una carpeta
+        let bundle = dir.join("Common/C.plugin/Contents");
+        std::fs::create_dir_all(bundle.join("MacOS")).unwrap();
+        std::fs::write(bundle.join("MacOS/C"), "1").unwrap();
+        let mac = now();
+        assert_ne!(updated, mac, "un plugin de macOS nuevo");
+        std::fs::write(bundle.join("MacOS/C"), "22").unwrap();
+        assert_ne!(mac, now(), "y actualizado");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

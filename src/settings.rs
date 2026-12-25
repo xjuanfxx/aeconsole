@@ -1,6 +1,7 @@
-//! Ajustes en %APPDATA%\AeConsole\settings.json. Se pueden editar a mano (comando
+//! Ajustes en %APPDATA%\AeConsole\settings.json (en macOS, ~/Library/Application Support/AeConsole). Se pueden editar a mano (comando
 //! "Edit settings file"): AeConsole los vuelve a leer cada vez que se abre si cambiaron.
 
+use crate::keys::Mods;
 use crate::theme::ThemeDef;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -99,7 +100,11 @@ impl Default for Settings {
 }
 
 pub fn dir() -> PathBuf {
-    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("AeConsole")
+    #[cfg(target_os = "macos")]
+    let base = std::env::home_dir().map(|h| h.join("Library/Application Support"));
+    #[cfg(not(target_os = "macos"))]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    base.unwrap_or_else(std::env::temp_dir).join("AeConsole")
 }
 
 pub fn path() -> PathBuf {
@@ -178,22 +183,31 @@ impl Settings {
     }
 }
 
-/// Atajo leído de texto: (ctrl, shift, alt, tecla virtual)
+/// Aviso al grabar una tecla que no sirve como atajo.
+pub const NEEDS_MOD: &str = if cfg!(target_os = "macos") { "Add Cmd, Ctrl or Opt to that key (or use an F key)" } else { "Add Ctrl or Alt to that key (or use an F key)" };
+
+/// Atajo leído de texto: modificadores y tecla virtual. Cmd solo existe en macOS, donde Alt se
+/// escribe "Opt" (se entienden los dos nombres en los dos sistemas).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hotkey {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
+    pub cmd: bool,
     pub vk: u16,
 }
 
 impl Hotkey {
+    pub fn new(m: Mods, vk: u16) -> Hotkey {
+        Hotkey { ctrl: m.ctrl, shift: m.shift, alt: m.alt, cmd: m.cmd, vk }
+    }
+
     /// ¿Se puede usar como atajo en todo AE? Una letra sola (o con Shift) dejaría de escribirse
     /// en las capas de texto y los campos.
     pub fn usable(&self) -> bool {
         let fkey = (0x70..=0x87).contains(&self.vk);
         let types = matches!(self.vk, 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x69 | 0xBA..=0xC0 | 0xDB..=0xDE);
-        self.ctrl || self.alt || fkey || (self.shift && !types)
+        self.ctrl || self.alt || self.cmd || fkey || (self.shift && !types)
     }
 }
 
@@ -218,10 +232,13 @@ pub fn format_hotkey(hk: Hotkey) -> String {
         s += "Ctrl+";
     }
     if hk.alt {
-        s += "Alt+";
+        s += if cfg!(target_os = "macos") { "Opt+" } else { "Alt+" };
     }
     if hk.shift {
         s += "Shift+";
+    }
+    if hk.cmd {
+        s += "Cmd+";
     }
     s + &key_name(hk.vk).unwrap_or_else(|| format!("0x{:02X}", hk.vk))
 }
@@ -230,7 +247,7 @@ pub fn parse_hotkey(s: &str) -> Option<Hotkey> {
     if s.trim().is_empty() {
         return None;
     }
-    let mut hk = Hotkey { ctrl: false, shift: false, alt: false, vk: 0 };
+    let mut hk = Hotkey::new(Mods::default(), 0);
     let parts: Vec<&str> = s.split('+').map(|p| p.trim()).collect();
     // "Ctrl++" → la tecla es "+"... no se usa; la última parte es la tecla
     for (i, part) in parts.iter().enumerate() {
@@ -239,7 +256,8 @@ pub fn parse_hotkey(s: &str) -> Option<Hotkey> {
         match lower.as_str() {
             "ctrl" | "control" if !last => hk.ctrl = true,
             "shift" if !last => hk.shift = true,
-            "alt" if !last => hk.alt = true,
+            "alt" | "opt" | "option" if !last => hk.alt = true,
+            "cmd" | "command" if !last => hk.cmd = true,
             _ if last => {
                 hk.vk = if part.len() == 1 && part.as_bytes()[0].is_ascii_alphanumeric() {
                     part.as_bytes()[0].to_ascii_uppercase() as u16
@@ -267,6 +285,15 @@ mod tests {
         assert_eq!(s.theme, "nord");
         assert!(s.open_effect_controls);
         assert!(from_json(b"{ \"theme\": ").is_err());
+    }
+
+    #[test]
+    fn mac_shortcuts_round_trip() {
+        let h = parse_hotkey("Opt+Shift+Cmd+G").unwrap();
+        assert_eq!((h.ctrl, h.alt, h.shift, h.cmd, h.vk), (false, true, true, true, b'G' as u16));
+        assert_eq!(parse_hotkey(&format_hotkey(h)), Some(h));
+        assert_eq!(parse_hotkey("Alt+G"), parse_hotkey("Option+G"));
+        assert!(parse_hotkey("Cmd+G").unwrap().usable());
     }
 
     #[test]

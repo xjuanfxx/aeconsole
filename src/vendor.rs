@@ -2,15 +2,10 @@
 //! No se incluyen logos de terceros: se dibujan iniciales, o el PNG que el usuario ponga en
 //! %APPDATA%\AeConsole\vendors\<slug>.png.
 
-use crate::gfx::Gfx;
+use crate::gfx::{Canvas, Gfx, Image, Rect};
 use crate::theme::Rgb;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use windows::core::HSTRING;
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::*;
 
 pub struct Vendor {
     /// nombre de archivo (sin .png) para un logo propio
@@ -177,19 +172,28 @@ pub fn folder() -> PathBuf {
 
 #[derive(Clone)]
 pub enum Logo {
-    Bmp(ID2D1Bitmap),
+    Img(Image),
     /// silueta (<slug>.mono.png): se pinta con el color del texto del tema
-    Mask(ID2D1Bitmap),
-    /// documento SVG con un viewport de SVG_VP×SVG_VP
-    Svg(ID2D1SvgDocument),
+    Mask(Image),
 }
 
-const SVG_VP: f32 = 64.0;
-
-/// Logos propios cargados para un render target concreto.
+/// Logos propios ya cargados.
 #[derive(Default)]
 pub struct Logos {
     map: HashMap<String, Option<Logo>>,
+}
+
+/// El archivo de un logo: el de la carpeta del usuario o, en macOS, el que viene en el plugin.
+fn find(name: &str) -> Option<PathBuf> {
+    let own = folder().join(name);
+    if own.exists() {
+        return Some(own);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(p) = crate::plat::resources().map(|r| r.join("vendors").join(name)).filter(|p| p.exists()) {
+        return Some(p);
+    }
+    None
 }
 
 impl Logos {
@@ -197,125 +201,22 @@ impl Logos {
         self.map.clear();
     }
 
-    pub fn get(&mut self, rt: &ID2D1RenderTarget, slug: &str) -> Option<Logo> {
+    pub fn get(&mut self, canvas: &Canvas, slug: &str) -> Option<Logo> {
         if let Some(b) = self.map.get(slug) {
             return b.clone();
         }
-        let png = folder().join(format!("{slug}.png"));
-        let svg = folder().join(format!("{slug}.svg"));
-        let mono = folder().join(format!("{slug}.mono.png"));
-        let b = if mono.exists() {
-            load(rt, &mono).map(Logo::Mask)
-        } else if png.exists() {
-            load(rt, &png).map(Logo::Bmp)
-        } else if svg.exists() {
-            load_svg(rt, &svg).map(Logo::Svg)
+        let b = if let Some(p) = find(&format!("{slug}.mono.png")) {
+            Image::load(canvas, &p).map(Logo::Mask)
+        } else if let Some(p) = find(&format!("{slug}.png")).or_else(|| find(&format!("{slug}.svg"))) {
+            Image::load(canvas, &p).map(Logo::Img)
         } else if AESCRIPTS.contains(&slug) {
-            self.get(rt, "aescripts")
+            self.get(canvas, "aescripts")
         } else {
             None
         };
         self.map.insert(slug.to_string(), b.clone());
         b
     }
-}
-
-fn load(rt: &ID2D1RenderTarget, p: &std::path::Path) -> Option<ID2D1Bitmap> {
-    unsafe {
-        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let dec = wic.CreateDecoderFromFilename(&HSTRING::from(p.as_os_str()), None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
-        let frame = dec.GetFrame(0).ok()?;
-        let conv = wic.CreateFormatConverter().ok()?;
-        conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut).ok()?;
-        rt.CreateBitmapFromWicBitmap(&conv, None).ok()
-    }
-}
-
-fn load_svg(rt: &ID2D1RenderTarget, p: &std::path::Path) -> Option<ID2D1SvgDocument> {
-    use windows::core::Interface;
-    let text = std::fs::read_to_string(p).ok()?;
-    let bytes = normalize_svg(&text).into_bytes();
-    unsafe {
-        let dc: ID2D1DeviceContext5 = rt.cast().ok()?;
-        let stream = windows::Win32::UI::Shell::SHCreateMemStream(Some(&bytes))?;
-        dc.CreateSvgDocument(&stream, D2D_SIZE_F { width: SVG_VP, height: SVG_VP }).ok()
-    }
-}
-
-/// Direct2D no entiende hojas de estilo CSS ni escala al viewport si el SVG trae width/height:
-/// pasa las reglas `.clase { prop: valor }` a atributos y fija el tamaño a SVG_VP.
-fn normalize_svg(src: &str) -> String {
-    let mut s = src.to_string();
-    // 1) reglas de clase de <style>
-    let mut rules: Vec<(String, String)> = vec![];
-    if let (Some(a), Some(b)) = (s.find("<style"), s.find("</style>")) {
-        if let Some(open) = s[a..b].find('>') {
-            let css = s[a + open + 1..b].to_string();
-            for rule in css.split('}') {
-                let Some((sel, body)) = rule.split_once('{') else { continue };
-                let attrs: String = body
-                    .split(';')
-                    .filter_map(|d| d.split_once(':'))
-                    .map(|(k, v)| format!(" {}=\"{}\"", k.trim(), v.trim()))
-                    .collect();
-                for sel in sel.split(',') {
-                    if let Some(c) = sel.trim().strip_prefix('.') {
-                        rules.push((c.to_string(), attrs.clone()));
-                    }
-                }
-            }
-        }
-        s.replace_range(a..b + "</style>".len(), "");
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s.as_str();
-    while let Some(i) = rest.find("class=\"") {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 7..];
-        let end = after.find('"').unwrap_or(after.len());
-        let attrs: String = after[..end]
-            .split_whitespace()
-            .filter_map(|c| rules.iter().find(|(n, _)| n == c).map(|(_, a)| a.clone()))
-            .collect();
-        out.push_str(attrs.trim_start());
-        rest = &after[(end + 1).min(after.len())..];
-    }
-    out.push_str(rest);
-    // 2) etiqueta raíz: quitar width/height (guardando el viewBox) y poner SVG_VP
-    let Some(a) = out.find("<svg") else { return out };
-    let Some(len) = out[a..].find('>') else { return out };
-    let tag = out[a..a + len].to_string();
-    let attr = |name: &str| -> Option<String> {
-        let mut from = 0;
-        while let Some(i) = tag[from..].find(&format!("{name}=\"")) {
-            let i = from + i;
-            if i > 0 && tag.as_bytes()[i - 1].is_ascii_whitespace() {
-                let v = &tag[i + name.len() + 2..];
-                return v.find('"').map(|e| v[..e].to_string());
-            }
-            from = i + 1;
-        }
-        None
-    };
-    let num = |v: Option<String>| v.and_then(|v| v.trim_end_matches("px").trim().parse::<f32>().ok());
-    let (w, h) = (num(attr("width")), num(attr("height")));
-    let mut new = tag.clone();
-    for name in ["width", "height"] {
-        if let Some(v) = attr(name) {
-            new = new.replacen(&format!(" {name}=\"{v}\""), "", 1).replacen(&format!("\n{name}=\"{v}\""), "", 1);
-            for ws in ["\r\n   ", "\n   ", "\t"] {
-                new = new.replacen(&format!("{ws}{name}=\"{v}\""), "", 1);
-            }
-        }
-    }
-    if attr("viewBox").is_none() {
-        if let (Some(w), Some(h)) = (w, h) {
-            new.push_str(&format!(" viewBox=\"0 0 {w} {h}\""));
-        }
-    }
-    new.push_str(&format!(" width=\"{SVG_VP}\" height=\"{SVG_VP}\""));
-    out.replace_range(a..a + len, &new);
-    out
 }
 
 /// Categoría para mostrar: los obsoletos de terceros llevan el fabricante ("Sapphire Obsolete").
@@ -346,45 +247,21 @@ pub fn write_detected(effects: &[(String, String, String)]) {
 }
 
 /// Dibuja el distintivo centrado en `r` (logo propio si hay y se pidió, si no las iniciales).
-pub fn draw(p: &crate::gfx::Painter, g: &Gfx, logos: Option<&mut Logos>, v: &Vendor, r: D2D_RECT_F, c: Rgb, fg: Rgb, alpha: f32) {
+pub fn draw(p: &crate::gfx::Painter, g: &Gfx, logos: Option<&mut Logos>, v: &Vendor, r: Rect, c: Rgb, fg: Rgb, alpha: f32) {
     let cx = (r.left + r.right) / 2.0;
     let cy = (r.top + r.bottom) / 2.0;
     if let Some(logos) = logos {
-        match logos.get(p.rt, &v.slug) {
-            Some(Logo::Bmp(bmp)) => unsafe {
-                let s = bmp.GetSize();
-                let k = 16.0 / s.width.max(s.height).max(1.0);
-                let (w, h) = (s.width * k, s.height * k);
-                let dst = crate::gfx::rect(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0);
-                p.rt.DrawBitmap(&bmp, Some(&dst), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
-                return;
-            },
-            Some(Logo::Mask(bmp)) => unsafe {
-                let s = bmp.GetSize();
-                let k = 16.0 / s.width.max(s.height).max(1.0);
-                let (w, h) = (s.width * k, s.height * k);
-                let dst = crate::gfx::rect(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0);
-                let src = crate::gfx::rect(0.0, 0.0, s.width, s.height);
-                let old = p.rt.GetAntialiasMode();
-                p.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-                p.rt.FillOpacityMask(&bmp, p.brush(fg, alpha), D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(&dst), Some(&src));
-                p.rt.SetAntialiasMode(old);
-                return;
-            },
-            Some(Logo::Svg(doc)) => unsafe {
-                use windows::core::Interface;
-                if let Ok(dc) = p.rt.cast::<ID2D1DeviceContext5>() {
-                    let mut old = windows_numerics::Matrix3x2::default();
-                    p.rt.GetTransform(&mut old);
-                    let k = 16.0 / SVG_VP;
-                    let local = windows_numerics::Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: cx - 8.0, M32: cy - 8.0 };
-                    p.rt.SetTransform(&(local * old));
-                    dc.DrawSvgDocument(&doc);
-                    p.rt.SetTransform(&old);
-                    return;
-                }
-            },
-            None => {}
+        if let Some(logo) = logos.get(p.rt, &v.slug) {
+            let (Logo::Img(img) | Logo::Mask(img)) = &logo;
+            let (w, h) = img.size();
+            let k = 16.0 / w.max(h).max(1.0);
+            let (w, h) = (w * k, h * k);
+            let dst = crate::gfx::rect(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0);
+            match &logo {
+                Logo::Img(_) => p.image(img, dst, alpha),
+                Logo::Mask(_) => p.mask(img, dst, fg, alpha),
+            }
+            return;
         }
     }
     if v.slug == "aftereffects" {

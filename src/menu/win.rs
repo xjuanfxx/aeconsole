@@ -1,6 +1,7 @@
 //! Menús emergentes propios (con el tema de AeConsole en vez de los menús blancos de Windows).
 //! `popup` es modal como TrackPopupMenu: corre su propio bucle de mensajes y devuelve el id elegido.
 
+use super::MItem;
 use crate::gfx::{rect, Align, Gfx, Painter};
 use crate::theme::Theme;
 use windows::core::w;
@@ -13,54 +14,15 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub enum MItem {
-    Item { id: u32, label: String, hint: String, icon: Option<char>, checked: bool, enabled: bool },
-    Sub { label: String, icon: Option<char>, items: Vec<MItem> },
-    Header(String),
-    Sep,
+fn selectable(it: &MItem) -> bool {
+    matches!(it, MItem::Item { enabled: true, .. } | MItem::Sub { .. })
 }
 
-impl MItem {
-    pub fn item(id: u32, label: &str) -> MItem {
-        MItem::Item { id, label: label.into(), hint: String::new(), icon: None, checked: false, enabled: true }
-    }
-    pub fn hint(mut self, h: &str) -> MItem {
-        if let MItem::Item { hint, .. } = &mut self {
-            *hint = h.into();
-        }
-        self
-    }
-    pub fn icon(mut self, c: char) -> MItem {
-        match &mut self {
-            MItem::Item { icon, .. } | MItem::Sub { icon, .. } => *icon = Some(c),
-            _ => {}
-        }
-        self
-    }
-    pub fn checked(mut self, v: bool) -> MItem {
-        if let MItem::Item { checked, .. } = &mut self {
-            *checked = v;
-        }
-        self
-    }
-    pub fn enabled(mut self, v: bool) -> MItem {
-        if let MItem::Item { enabled, .. } = &mut self {
-            *enabled = v;
-        }
-        self
-    }
-    pub fn sub(label: &str, items: Vec<MItem>) -> MItem {
-        MItem::Sub { label: label.into(), icon: None, items }
-    }
-    fn selectable(&self) -> bool {
-        matches!(self, MItem::Item { enabled: true, .. } | MItem::Sub { .. })
-    }
-    fn height(&self) -> f32 {
-        match self {
-            MItem::Sep => 9.0,
-            MItem::Header(_) => 22.0,
-            _ => 26.0,
-        }
+fn height(it: &MItem) -> f32 {
+    match it {
+        MItem::Sep => 9.0,
+        MItem::Header(_) => 22.0,
+        _ => 26.0,
     }
 }
 
@@ -87,16 +49,16 @@ impl Level {
         let mut yy = PAD;
         let ly = (y - self.pos.1) as f32 / s;
         for (i, it) in self.items().iter().enumerate() {
-            let h = it.height();
+            let h = height(it);
             if ly >= yy && ly < yy + h {
-                return it.selectable().then_some(i);
+                return selectable(it).then_some(i);
             }
             yy += h;
         }
         None
     }
     fn item_top(&self, idx: usize, s: f32) -> i32 {
-        let y: f32 = PAD + self.items()[..idx].iter().map(|i| i.height()).sum::<f32>();
+        let y: f32 = PAD + self.items()[..idx].iter().map(|i| height(i)).sum::<f32>();
         self.pos.1 + (y * s) as i32
     }
 }
@@ -139,7 +101,7 @@ impl<'a> Menu<'a> {
         let mut w: f32 = 150.0;
         let mut h = PAD * 2.0;
         for it in items {
-            h += it.height();
+            h += height(it);
             let tw = match it {
                 MItem::Item { label, hint, .. } => {
                     self.g.width(label, &self.g.f.row) + if hint.is_empty() { 0.0 } else { self.g.width(hint, &self.g.f.mono_sm) + 24.0 }
@@ -226,7 +188,7 @@ impl<'a> Menu<'a> {
             let w = l.size.0 as f32 / self.s;
             let mut y = PAD;
             for (idx, it) in l.items().iter().enumerate() {
-                let h = it.height();
+                let h = height(it);
                 match it {
                     MItem::Sep => p.line(10.0, y + 4.5, w - 10.0, y + 4.5, t.surface0, 1.0, 1.0),
                     MItem::Header(s) => {
@@ -289,7 +251,7 @@ impl<'a> Menu<'a> {
         let left = l.pos.0;
         self.open(ptr, x, y, Some(left));
         if select_first {
-            let first = self.levels[lvl + 1].items().iter().position(|i| i.selectable());
+            let first = self.levels[lvl + 1].items().iter().position(|i| selectable(i));
             self.set_hover(lvl + 1, first);
         }
         self.paint(lvl);
@@ -299,7 +261,7 @@ impl<'a> Menu<'a> {
         let lvl = self.levels.len() - 1;
         let items = self.levels[lvl].items();
         let n = items.len() as i32;
-        let sel: Vec<i32> = (0..n).filter(|&i| items[i as usize].selectable()).collect();
+        let sel: Vec<i32> = (0..n).filter(|&i| selectable(&items[i as usize])).collect();
         if sel.is_empty() {
             return;
         }

@@ -2,11 +2,20 @@
 //! las fuentes de AeTint (Inter, Archivo Expanded, JetBrains Mono, embebidas) y primitivas pequeñas.
 
 use crate::theme::Rgb;
+use std::path::Path;
 use windows::core::{w, Interface, HSTRING, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::*;
 use windows_numerics::Vector2;
+
+// Los mismos nombres que en macOS (gfx_mac.rs), para que la interfaz no dependa del sistema.
+pub type Rect = D2D_RECT_F;
+/// Donde se dibuja: una ventana o una imagen.
+pub type Canvas = ID2D1RenderTarget;
+pub type Font = IDWriteTextFormat;
 
 const FONTS: &[(&str, &[u8])] = &[
     ("Inter-Regular.ttf", include_bytes!("../fonts/Inter-Regular.ttf")),
@@ -24,26 +33,28 @@ pub enum Fam {
     Icons,
 }
 
+// (algunas solo las usa el setup)
+#[allow(dead_code)]
 pub struct F {
-    pub query: IDWriteTextFormat,
-    pub row: IDWriteTextFormat,
-    pub row_med: IDWriteTextFormat,
-    pub small: IDWriteTextFormat,
-    pub small_med: IDWriteTextFormat,
-    pub tiny: IDWriteTextFormat,
-    pub cap: IDWriteTextFormat,
-    pub cap_lg: IDWriteTextFormat,
-    pub btn: IDWriteTextFormat,
-    pub mono: IDWriteTextFormat,
-    pub mono_sm: IDWriteTextFormat,
-    pub icon_sm: IDWriteTextFormat,
-    pub icon: IDWriteTextFormat,
-    pub icon_lg: IDWriteTextFormat,
-    pub fx: IDWriteTextFormat,
-    pub title: IDWriteTextFormat,
-    pub heading: IDWriteTextFormat,
-    pub icon_xl: IDWriteTextFormat,
-    pub ae: IDWriteTextFormat,
+    pub query: Font,
+    pub row: Font,
+    pub row_med: Font,
+    pub small: Font,
+    pub small_med: Font,
+    pub tiny: Font,
+    pub cap: Font,
+    pub cap_lg: Font,
+    pub btn: Font,
+    pub mono: Font,
+    pub mono_sm: Font,
+    pub icon_sm: Font,
+    pub icon: Font,
+    pub icon_lg: Font,
+    pub fx: Font,
+    pub title: Font,
+    pub heading: Font,
+    pub icon_xl: Font,
+    pub ae: Font,
 }
 
 pub struct Gfx {
@@ -149,17 +160,17 @@ fn make_fmt(dw: &IDWriteFactory, coll: Option<&IDWriteFontCollection>, icons: &s
 
 impl Gfx {
 
-    pub fn layout(&self, s: &str, f: &IDWriteTextFormat, w: f32, h: f32) -> Option<IDWriteTextLayout> {
+    pub fn layout(&self, s: &str, f: &Font, w: f32, h: f32) -> Option<IDWriteTextLayout> {
         let ws: Vec<u16> = s.encode_utf16().collect();
         unsafe { self.dw.CreateTextLayout(&ws, f, w.max(1.0), h.max(1.0)).ok() }
     }
 
-    pub fn width(&self, s: &str, f: &IDWriteTextFormat) -> f32 {
+    pub fn width(&self, s: &str, f: &Font) -> f32 {
         self.width_sp(s, f, 0.0)
     }
 
     /// Ancho con espaciado entre letras (para las etiquetas en mayúsculas).
-    pub fn width_sp(&self, s: &str, f: &IDWriteTextFormat, sp: f32) -> f32 {
+    pub fn width_sp(&self, s: &str, f: &Font, sp: f32) -> f32 {
         let Some(l) = self.layout(s, f, 4000.0, 50.0) else { return 0.0 };
         unsafe {
             if sp != 0.0 {
@@ -172,17 +183,32 @@ impl Gfx {
             m.widthIncludingTrailingWhitespace
         }
     }
+
+    /// Posición del cursor de texto antes del carácter `at`, y ancho de todo el texto.
+    pub fn caret(&self, s: &str, f: &Font, w: f32, h: f32, at: usize) -> (f32, f32) {
+        let Some(l) = self.layout(s, f, w, h) else { return (0.0, 0.0) };
+        // DirectWrite cuenta en UTF-16
+        let at = s.chars().take(at).map(|c| c.len_utf16() as u32).sum();
+        unsafe {
+            let (mut x, mut y) = (0f32, 0f32);
+            let mut hm = DWRITE_HIT_TEST_METRICS::default();
+            let _ = l.HitTestTextPosition(at, false, &mut x, &mut y, &mut hm);
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let _ = l.GetMetrics(&mut m);
+            (x, m.width)
+        }
+    }
 }
 
-pub fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
-    D2D_RECT_F { left: l, top: t, right: r, bottom: b }
+pub fn rect(l: f32, t: f32, r: f32, b: f32) -> Rect {
+    Rect { left: l, top: t, right: r, bottom: b }
 }
 
 pub fn v2(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
 }
 
-pub fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
+pub fn inside(r: &Rect, x: f32, y: f32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
@@ -199,13 +225,13 @@ pub enum Align {
 
 /// Pincel único que cambia de color en cada llamada.
 pub struct Painter<'a> {
-    pub rt: &'a ID2D1RenderTarget,
+    pub rt: &'a Canvas,
     pub g: &'a Gfx,
     br: ID2D1SolidColorBrush,
 }
 
 impl<'a> Painter<'a> {
-    pub fn new(rt: &'a ID2D1RenderTarget, g: &'a Gfx) -> Painter<'a> {
+    pub fn new(rt: &'a Canvas, g: &'a Gfx) -> Painter<'a> {
         let br = unsafe { rt.CreateSolidColorBrush(&col(Rgb(1.0, 1.0, 1.0), 1.0), None).unwrap() };
         Painter { rt, g, br }
     }
@@ -219,7 +245,7 @@ impl<'a> Painter<'a> {
         unsafe { self.rt.Clear(Some(&col(c, 1.0))) }
     }
 
-    pub fn fill(&self, r: D2D_RECT_F, rad: f32, c: Rgb, a: f32) {
+    pub fn fill(&self, r: Rect, rad: f32, c: Rgb, a: f32) {
         unsafe {
             if rad > 0.0 {
                 self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: rad, radiusY: rad }, self.brush(c, a));
@@ -229,7 +255,7 @@ impl<'a> Painter<'a> {
         }
     }
 
-    pub fn stroke(&self, r: D2D_RECT_F, rad: f32, c: Rgb, a: f32, w: f32) {
+    pub fn stroke(&self, r: Rect, rad: f32, c: Rgb, a: f32, w: f32) {
         let h = w / 2.0;
         let r = rect(r.left + h, r.top + h, r.right - h, r.bottom - h);
         unsafe { self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: rad, radiusY: rad }, self.brush(c, a), w, None) }
@@ -243,7 +269,7 @@ impl<'a> Painter<'a> {
         unsafe { self.rt.FillEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: r, radiusY: r }, self.brush(c, a)) }
     }
 
-    pub fn text(&self, s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, c: Rgb, a: f32, al: Align) {
+    pub fn text(&self, s: &str, f: &Font, r: Rect, c: Rgb, a: f32, al: Align) {
         unsafe {
             let _ = f.SetTextAlignment(match al {
                 Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -256,8 +282,46 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Texto en una línea desde (x, y), centrado en la altura `h`.
+    pub fn plain(&self, s: &str, f: &Font, x: f32, y: f32, w: f32, h: f32, c: Rgb) {
+        if let Some(l) = self.g.layout(s, f, w, h) {
+            unsafe { self.rt.DrawTextLayout(v2(x, y), &l, self.brush(c, 1.0), D2D1_DRAW_TEXT_OPTIONS_NONE) }
+        }
+    }
+
+    pub fn image(&self, img: &Image, dst: Rect, a: f32) {
+        unsafe {
+            match img {
+                Image::Bmp(b) => self.rt.DrawBitmap(b, Some(&dst), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+                Image::Svg(doc) => {
+                    let Ok(dc) = self.rt.cast::<ID2D1DeviceContext5>() else { return };
+                    let mut old = windows_numerics::Matrix3x2::default();
+                    self.rt.GetTransform(&mut old);
+                    let k = (dst.right - dst.left) / SVG_VP;
+                    let local = windows_numerics::Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: dst.left, M32: dst.top };
+                    self.rt.SetTransform(&(local * old));
+                    dc.DrawSvgDocument(doc);
+                    self.rt.SetTransform(&old);
+                }
+            }
+        }
+    }
+
+    /// La silueta de la imagen, de un color.
+    pub fn mask(&self, img: &Image, dst: Rect, c: Rgb, a: f32) {
+        let Image::Bmp(b) = img else { return self.image(img, dst, a) };
+        unsafe {
+            let s = b.GetSize();
+            let src = rect(0.0, 0.0, s.width, s.height);
+            let old = self.rt.GetAntialiasMode();
+            self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            self.rt.FillOpacityMask(b, self.brush(c, a), D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(&dst), Some(&src));
+            self.rt.SetAntialiasMode(old);
+        }
+    }
+
     /// Etiqueta en mayúsculas con espaciado (estilo AeTint). Devuelve el ancho.
-    pub fn caps(&self, s: &str, f: &IDWriteTextFormat, x: f32, y: f32, h: f32, c: Rgb, a: f32, sp: f32) -> f32 {
+    pub fn caps(&self, s: &str, f: &Font, x: f32, y: f32, h: f32, c: Rgb, a: f32, sp: f32) -> f32 {
         let up = s.to_uppercase();
         let Some(l) = self.g.layout(&up, f, 2000.0, h) else { return 0.0 };
         unsafe {
@@ -272,7 +336,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Texto con las letras de `marks` (posiciones en chars) resaltadas.
-    pub fn marked(&self, s: &str, f: &IDWriteTextFormat, x: f32, y: f32, w: f32, h: f32, c: Rgb, mark: Rgb, marks: &[usize]) {
+    pub fn marked(&self, s: &str, f: &Font, x: f32, y: f32, w: f32, h: f32, c: Rgb, mark: Rgb, marks: &[usize]) {
         let Some(l) = self.g.layout(s, f, w, h) else { return };
         unsafe {
             if !marks.is_empty() {
@@ -297,7 +361,7 @@ impl<'a> Painter<'a> {
         }
     }
 
-    pub fn clip(&self, r: D2D_RECT_F) {
+    pub fn clip(&self, r: Rect) {
         unsafe { self.rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED) }
     }
 
@@ -313,4 +377,135 @@ pub fn on(c: Rgb) -> Rgb {
     } else {
         Rgb(1.0, 1.0, 1.0)
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Imágenes (logos)
+
+const SVG_VP: f32 = 64.0;
+
+/// Una imagen cargada para un `Canvas` concreto (y los de su misma ventana).
+#[derive(Clone)]
+pub enum Image {
+    Bmp(ID2D1Bitmap),
+    /// documento SVG con un viewport de SVG_VP×SVG_VP
+    Svg(ID2D1SvgDocument),
+}
+
+impl Image {
+    /// PNG o SVG, según la extensión.
+    pub fn load(rt: &Canvas, p: &Path) -> Option<Image> {
+        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("svg")) {
+            load_svg(rt, p).map(Image::Svg)
+        } else {
+            load_png(rt, p).map(Image::Bmp)
+        }
+    }
+
+    pub fn size(&self) -> (f32, f32) {
+        match self {
+            Image::Bmp(b) => {
+                let s = unsafe { b.GetSize() };
+                (s.width, s.height)
+            }
+            Image::Svg(_) => (SVG_VP, SVG_VP),
+        }
+    }
+}
+
+fn load_png(rt: &Canvas, p: &Path) -> Option<ID2D1Bitmap> {
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let dec = wic.CreateDecoderFromFilename(&HSTRING::from(p.as_os_str()), None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let conv = wic.CreateFormatConverter().ok()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut).ok()?;
+        rt.CreateBitmapFromWicBitmap(&conv, None).ok()
+    }
+}
+
+fn load_svg(rt: &Canvas, p: &Path) -> Option<ID2D1SvgDocument> {
+    let text = std::fs::read_to_string(p).ok()?;
+    let bytes = normalize_svg(&text).into_bytes();
+    unsafe {
+        let dc: ID2D1DeviceContext5 = rt.cast().ok()?;
+        let stream = windows::Win32::UI::Shell::SHCreateMemStream(Some(&bytes))?;
+        dc.CreateSvgDocument(&stream, D2D_SIZE_F { width: SVG_VP, height: SVG_VP }).ok()
+    }
+}
+
+/// Direct2D no entiende hojas de estilo CSS ni escala al viewport si el SVG trae width/height:
+/// pasa las reglas `.clase { prop: valor }` a atributos y fija el tamaño a SVG_VP.
+fn normalize_svg(src: &str) -> String {
+    let mut s = src.to_string();
+    // 1) reglas de clase de <style>
+    let mut rules: Vec<(String, String)> = vec![];
+    if let (Some(a), Some(b)) = (s.find("<style"), s.find("</style>")) {
+        if let Some(open) = s[a..b].find('>') {
+            let css = s[a + open + 1..b].to_string();
+            for rule in css.split('}') {
+                let Some((sel, body)) = rule.split_once('{') else { continue };
+                let attrs: String = body
+                    .split(';')
+                    .filter_map(|d| d.split_once(':'))
+                    .map(|(k, v)| format!(" {}=\"{}\"", k.trim(), v.trim()))
+                    .collect();
+                for sel in sel.split(',') {
+                    if let Some(c) = sel.trim().strip_prefix('.') {
+                        rules.push((c.to_string(), attrs.clone()));
+                    }
+                }
+            }
+        }
+        s.replace_range(a..b + "</style>".len(), "");
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(i) = rest.find("class=\"") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 7..];
+        let end = after.find('"').unwrap_or(after.len());
+        let attrs: String = after[..end]
+            .split_whitespace()
+            .filter_map(|c| rules.iter().find(|(n, _)| n == c).map(|(_, a)| a.clone()))
+            .collect();
+        out.push_str(attrs.trim_start());
+        rest = &after[(end + 1).min(after.len())..];
+    }
+    out.push_str(rest);
+    // 2) etiqueta raíz: quitar width/height (guardando el viewBox) y poner SVG_VP
+    let Some(a) = out.find("<svg") else { return out };
+    let Some(len) = out[a..].find('>') else { return out };
+    let tag = out[a..a + len].to_string();
+    let attr = |name: &str| -> Option<String> {
+        let mut from = 0;
+        while let Some(i) = tag[from..].find(&format!("{name}=\"")) {
+            let i = from + i;
+            if i > 0 && tag.as_bytes()[i - 1].is_ascii_whitespace() {
+                let v = &tag[i + name.len() + 2..];
+                return v.find('"').map(|e| v[..e].to_string());
+            }
+            from = i + 1;
+        }
+        None
+    };
+    let num = |v: Option<String>| v.and_then(|v| v.trim_end_matches("px").trim().parse::<f32>().ok());
+    let (w, h) = (num(attr("width")), num(attr("height")));
+    let mut new = tag.clone();
+    for name in ["width", "height"] {
+        if let Some(v) = attr(name) {
+            new = new.replacen(&format!(" {name}=\"{v}\""), "", 1).replacen(&format!("\n{name}=\"{v}\""), "", 1);
+            for ws in ["\r\n   ", "\n   ", "\t"] {
+                new = new.replacen(&format!("{ws}{name}=\"{v}\""), "", 1);
+            }
+        }
+    }
+    if attr("viewBox").is_none() {
+        if let (Some(w), Some(h)) = (w, h) {
+            new.push_str(&format!(" viewBox=\"0 0 {w} {h}\""));
+        }
+    }
+    new.push_str(&format!(" width=\"{SVG_VP}\" height=\"{SVG_VP}\""));
+    out.replace_range(a..a + len, &new);
+    out
 }

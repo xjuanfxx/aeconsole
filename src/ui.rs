@@ -1,9 +1,12 @@
-//! Consola (barra de búsqueda compacta), avisos y menús, en su propio hilo con Direct2D/DirectWrite.
-//! La ventana de ajustes vive en el mismo hilo (settings_ui.rs).
+//! Consola (barra de búsqueda compacta), avisos y menús. Aquí está lo que hacen y cómo se dibujan;
+//! las ventanas, los temporizadores y las teclas llegan de `plat` (en Windows, desde un hilo propio;
+//! en macOS, desde el principal). Los ajustes se dibujan en la misma ventana (settings_ui.rs).
 
 use crate::capture::{self, Mode as Cap};
-use crate::gfx::{inside, rect, v2, Align, Gfx, Painter};
+use crate::gfx::{inside, rect, Align, Canvas, Gfx, Painter, Rect};
+use crate::keys::{self, Mods};
 use crate::menu::{self, MItem};
+use crate::plat::{self, Area, Msg, Pt, Surface, Which, Win};
 use crate::search::{self, Hit, Item, Kind};
 use crate::theme::{self, Theme};
 use crate::{change_settings, push_job, settings, settings_ui, shared, Job};
@@ -12,27 +15,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::*;
 
-const WM_MOUSELEAVE: u32 = 0x02A3;
-const WM_APP_SHOW: u32 = WM_APP + 1;
-const WM_APP_HIDE: u32 = WM_APP + 2;
-const WM_APP_TOAST: u32 = WM_APP + 3;
-const WM_APP_QUIT: u32 = WM_APP + 4;
-const WM_APP_SETTINGS: u32 = WM_APP + 5;
-const WM_APP_BACK: u32 = WM_APP + 6;
 const TIMER_CARET: usize = 1;
 const TIMER_TOAST: usize = 2;
 const TIMER_FLASH: usize = 3;
@@ -49,14 +32,14 @@ const HEAD: f32 = 22.0;
 const FOOT: f32 = 24.0;
 const LIST_PAD: f32 = 4.0;
 
-static CONSOLE: AtomicIsize = AtomicIsize::new(0);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
+/// la ventana que tenía el foco antes de abrir la consola
 static PREV_FG: AtomicIsize = AtomicIsize::new(0);
-pub static OWNER: AtomicIsize = AtomicIsize::new(0);
+/// la ventana principal de AE
+static OWNER: AtomicIsize = AtomicIsize::new(0);
 /// Hay un diálogo abierto (archivos, confirmación): no ocultar la consola al perder el foco.
 pub static MODAL: AtomicBool = AtomicBool::new(false);
 static PENDING_TOAST: Mutex<Option<(String, bool)>> = Mutex::new(None);
-static THREAD: Mutex<bool> = Mutex::new(false);
 
 // ---------------------------------------------------------------------------------------------
 // API para el resto del plugin (cualquier hilo)
@@ -65,65 +48,36 @@ pub fn is_visible() -> bool {
     VISIBLE.load(Ordering::Relaxed)
 }
 
-pub fn remember_foreground(h: HWND) {
-    PREV_FG.store(h.0 as isize, Ordering::Relaxed);
-}
-
-fn post(msg: u32) {
-    let h = CONSOLE.load(Ordering::Relaxed);
-    if h != 0 {
-        unsafe {
-            let _ = PostMessageW(Some(HWND(h as *mut _)), msg, WPARAM(0), LPARAM(0));
-        }
-    }
+/// Guarda qué ventana tiene el foco, para devolvérselo al cerrar.
+pub fn remember_foreground() {
+    PREV_FG.store(plat::foreground(), Ordering::Relaxed);
 }
 
 pub fn show(owner: isize) {
     OWNER.store(owner, Ordering::Relaxed);
-    ensure_thread();
-    post(WM_APP_SHOW);
+    plat::post(Msg::Show);
 }
 
 pub fn hide() {
-    post(WM_APP_HIDE);
+    plat::post(Msg::Hide);
 }
 
 pub fn open_settings() {
-    ensure_thread();
-    post(WM_APP_SETTINGS);
+    plat::post(Msg::Settings);
 }
 
 /// Volver de los ajustes a la búsqueda.
 pub fn settings_back() {
-    post(WM_APP_BACK);
+    plat::post(Msg::Back);
 }
 
 pub fn toast(msg: &str, error: bool) {
     *PENDING_TOAST.lock().unwrap() = Some((msg.to_string(), error));
-    ensure_thread();
-    post(WM_APP_TOAST);
+    plat::post(Msg::Toast);
 }
 
 pub fn shutdown() {
-    post(WM_APP_QUIT);
-}
-
-fn ensure_thread() {
-    let mut started = THREAD.lock().unwrap();
-    if *started {
-        return;
-    }
-    *started = true;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("AeConsole UI".into())
-        .spawn(move || {
-            if std::panic::catch_unwind(move || ui_thread(tx)).is_err() {
-                crate::log("pánico en el hilo de la interfaz");
-            }
-        })
-        .unwrap();
-    let _ = rx.recv_timeout(std::time::Duration::from_secs(3));
+    plat::post(Msg::Quit);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -136,6 +90,12 @@ thread_local! {
 
 pub fn gfx() -> Rc<Gfx> {
     GFX.with(|g| g.borrow_mut().get_or_insert_with(|| Rc::new(Gfx::new())).clone())
+}
+
+/// Prepara la interfaz para sus dos ventanas. Lo llama `plat` una vez, en el hilo de la interfaz.
+pub fn start(console: Win, toast: Win) {
+    let ui = Ui::new(console, toast);
+    UI.with(|u| *u.borrow_mut() = Some(ui));
 }
 
 fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
@@ -158,97 +118,20 @@ pub fn resolve_theme(id: &str, st: &settings::Settings) -> Theme {
     all[0].clone()
 }
 
+/// AeTint es solo para Windows; en macOS su tema se ofrece si está su configuración.
+pub fn has_aetint() -> bool {
+    cfg!(windows) || theme::aetint_config_path().is_some_and(|p| p.exists())
+}
+
 /// Todos los temas que se pueden elegir: (id, nombre).
 pub fn theme_list(st: &settings::Settings) -> Vec<(String, String)> {
-    let mut v = vec![(theme::AETINT_ID.to_string(), "AeTint (live palette)".to_string())];
+    let mut v = vec![];
+    if has_aetint() {
+        v.push((theme::AETINT_ID.to_string(), "AeTint (live palette)".to_string()));
+    }
     v.extend(theme::builtin().iter().map(|t| (t.id.clone(), t.name.clone())));
     v.extend(st.custom_themes.iter().map(|t| (t.id.clone(), t.name.clone())));
     v
-}
-
-pub fn set_border(hwnd: HWND, t: &Theme, round: u32) {
-    unsafe {
-        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(33), &round as *const _ as *const _, 4);
-        let c: u32 = t.surface0.to_colorref();
-        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(34), &c as *const _ as *const _, 4);
-        let dark: u32 = (t.base.luma() < 0.5) as u32;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(20), &dark as *const _ as *const _, 4);
-    }
-}
-
-pub fn make_rt(g: &Gfx, hwnd: HWND, dpi: f32) -> Option<ID2D1HwndRenderTarget> {
-    unsafe {
-        let mut rc = RECT::default();
-        let _ = GetClientRect(hwnd, &mut rc);
-        let size = D2D_SIZE_U { width: (rc.right - rc.left).max(1) as u32, height: (rc.bottom - rc.top).max(1) as u32 };
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
-            dpiX: dpi,
-            dpiY: dpi,
-            ..Default::default()
-        };
-        let hp = D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd, pixelSize: size, presentOptions: D2D1_PRESENT_OPTIONS_NONE };
-        g.d2d.CreateHwndRenderTarget(&props, &hp).ok()
-    }
-}
-
-/// Ajusta el tamaño del render target al de la ventana.
-pub fn fit_rt(rt: &ID2D1HwndRenderTarget, hwnd: HWND) {
-    unsafe {
-        let mut rc = RECT::default();
-        let _ = GetClientRect(hwnd, &mut rc);
-        let size = D2D_SIZE_U { width: (rc.right - rc.left).max(1) as u32, height: (rc.bottom - rc.top).max(1) as u32 };
-        let cur = rt.GetPixelSize();
-        if cur.width != size.width || cur.height != size.height {
-            let _ = rt.Resize(&size);
-        }
-    }
-}
-
-pub fn monitor_dpi(pt: POINT) -> (f32, RECT) {
-    unsafe {
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(mon, &mut mi);
-        let (mut dx, mut dy) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        (dx as f32, mi.rcWork)
-    }
-}
-
-fn ui_thread(tx: std::sync::mpsc::Sender<()>) {
-    unsafe {
-        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let inst: HINSTANCE = GetModuleHandleW(None).map(|m| m.into()).unwrap_or_default();
-        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-        type Proc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
-        for (name, p) in [(w!("AeConsoleWindow"), console_proc as Proc), (w!("AeConsoleToast"), toast_proc as Proc)] {
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: CS_DROPSHADOW,
-                lpfnWndProc: Some(p),
-                hInstance: inst,
-                hCursor: cursor,
-                lpszClassName: name,
-                ..Default::default()
-            };
-            RegisterClassExW(&wc);
-        }
-        let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let console = CreateWindowExW(ex | WS_EX_LAYERED, w!("AeConsoleWindow"), w!("AeConsole"), WS_POPUP, 0, 0, 10, 10, None, None, Some(inst), None).unwrap();
-        let toastw = CreateWindowExW(ex | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT, w!("AeConsoleToast"), w!("AeConsole"), WS_POPUP, 0, 0, 10, 10, None, None, Some(inst), None).unwrap();
-        let ui = Ui::new(console, toastw);
-        UI.with(|u| *u.borrow_mut() = Some(ui));
-        CONSOLE.store(console.0 as isize, Ordering::Relaxed);
-        let _ = tx.send(());
-
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -268,11 +151,11 @@ enum Line {
 }
 
 struct Ui {
-    hwnd: HWND,
-    toast_hwnd: HWND,
+    win: Win,
+    toast_win: Win,
     g: Rc<Gfx>,
-    rt: Option<ID2D1HwndRenderTarget>,
-    toast_rt: Option<ID2D1HwndRenderTarget>,
+    surface: Surface,
+    toast_surface: Surface,
     query: Vec<char>,
     cursor: usize,
     select_all: bool,
@@ -288,7 +171,7 @@ struct Ui {
     max_rows: usize,
     dpi: f32,
     caret_on: bool,
-    last_mouse: (i32, i32),
+    last_mouse: Pt,
     mouse: (f32, f32),
     flash: Option<(String, bool)>,
     toast_msg: (String, bool),
@@ -296,8 +179,8 @@ struct Ui {
     toast_alpha: i32,
     toast_out: bool,
     shown_at: Instant,
-    btn_frame: D2D_RECT_F,
-    btn_menu: D2D_RECT_F,
+    btn_frame: Rect,
+    btn_menu: Rect,
     in_menu: bool,
     /// scroll que se ve (persigue a `scroll`)
     view_scroll: f32,
@@ -309,20 +192,20 @@ struct Ui {
     /// La consola muestra los ajustes en vez de la búsqueda.
     in_settings: bool,
     /// Dónde se abrió: x, y deseadas (bajo el cursor) y área de trabajo del monitor.
-    place: Option<(i32, i32, RECT)>,
+    place: Option<(i32, i32, Area)>,
     /// Centro de los ajustes (ventana de AE o monitor) y área de trabajo.
-    center: Option<(POINT, RECT)>,
+    center: Option<(Pt, Area)>,
 }
 
 impl Ui {
-    fn new(hwnd: HWND, toast_hwnd: HWND) -> Ui {
+    fn new(win: Win, toast_win: Win) -> Ui {
         let st = shared().settings.clone();
         Ui {
-            hwnd,
-            toast_hwnd,
+            win,
+            toast_win,
             g: gfx(),
-            rt: None,
-            toast_rt: None,
+            surface: Default::default(),
+            toast_surface: Default::default(),
             query: vec![],
             cursor: 0,
             select_all: false,
@@ -338,7 +221,7 @@ impl Ui {
             max_rows: st.visible_rows.clamp(4, 24),
             dpi: 96.0,
             caret_on: true,
-            last_mouse: (-1, -1),
+            last_mouse: Pt { x: -1, y: -1 },
             mouse: (-1.0, -1.0),
             flash: None,
             toast_msg: (String::new(), false),
@@ -468,18 +351,15 @@ impl Ui {
         };
         let x = ax.clamp(wa.left + 4, (wa.right - w - 4).max(wa.left + 4));
         let y = ay.clamp(wa.top + 4, (wa.bottom - h - 4).max(wa.top + 4));
-        unsafe {
-            let mut r = RECT::default();
-            let _ = GetWindowRect(self.hwnd, &mut r);
-            if let Some((t0, _, _)) = self.open_at {
-                // durante la animación de apertura la posición la pone tick()
-                self.open_at = Some((t0, x, y));
-                if r.right - r.left != w || r.bottom - r.top != h {
-                    let _ = SetWindowPos(self.hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-                }
-            } else if (r.left, r.top, r.right - r.left, r.bottom - r.top) != (x, y, w, h) {
-                let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        let r = self.win.area();
+        if let Some((t0, _, _)) = self.open_at {
+            // durante la animación de apertura la posición la pone tick()
+            self.open_at = Some((t0, x, y));
+            if (r.w(), r.h()) != (w, h) {
+                self.win.resize(w, h);
             }
+        } else if (r.left, r.top, r.w(), r.h()) != (x, y, w, h) {
+            self.win.place(x, y, w, h);
         }
     }
 
@@ -493,33 +373,25 @@ impl Ui {
         self.flash = None;
         self.mode = Mode::Search;
         if self.open_at.take().is_some() {
-            unsafe {
-                let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);
-            }
+            self.win.alpha(255);
         }
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIMER_CARET);
-            // centro: la ventana de AE si se conoce, si no el monitor del cursor
-            let owner = HWND(OWNER.load(Ordering::Relaxed) as *mut _);
-            let mut r = RECT::default();
-            let c = if !owner.0.is_null() && IsWindowVisible(owner).as_bool() && GetWindowRect(owner, &mut r).is_ok() {
-                POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }
-            } else {
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                let (_, wa) = monitor_dpi(pt);
-                POINT { x: (wa.left + wa.right) / 2, y: (wa.top + wa.bottom) / 2 }
-            };
-            let (dpi, wa) = monitor_dpi(c);
-            if dpi != self.dpi {
-                self.dpi = dpi;
-                self.rt = None;
-            }
-            self.center = Some((c, wa));
-        }
-        settings_ui::enter(self.hwnd, self.dpi, tab);
+        self.win.kill_timer(TIMER_CARET);
+        // centro: la ventana de AE si se conoce, si no el monitor del cursor
+        let owner = plat::window_area(OWNER.load(Ordering::Relaxed));
+        let c = owner.unwrap_or_else(|| plat::monitor(plat::cursor()).1).center();
+        let (dpi, wa) = plat::monitor(c);
+        self.set_dpi(dpi);
+        self.center = Some((c, wa));
+        settings_ui::enter(self.win, self.dpi, tab);
         self.place_window();
         self.invalidate();
+    }
+
+    fn set_dpi(&mut self, dpi: f32) {
+        if dpi != self.dpi {
+            self.dpi = dpi;
+            self.surface.reset();
+        }
     }
 
     fn leave_settings(&mut self) {
@@ -533,21 +405,17 @@ impl Ui {
         self.max_rows = st.visible_rows.clamp(4, 24);
         self.theme_id = st.theme.clone();
         self.theme = resolve_theme(&st.theme, &st);
-        set_border(self.hwnd, &self.theme, 2);
+        self.win.look(&self.theme);
         self.refilter();
         self.place_window();
-        unsafe {
-            self.caret_on = true;
-            SetTimer(Some(self.hwnd), TIMER_CARET, GetCaretBlinkTime().max(300), None);
-            let _ = SetFocus(Some(self.hwnd));
-        }
+        self.caret_on = true;
+        self.win.timer(TIMER_CARET, plat::caret_ms());
+        self.win.focus();
         self.invalidate();
     }
 
     fn invalidate(&self) {
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
+        self.win.invalidate();
     }
 
     // ---- mostrar / ocultar
@@ -571,48 +439,38 @@ impl Ui {
             settings_ui::leave();
         }
         self.refilter();
-        unsafe {
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let owner = HWND(OWNER.load(Ordering::Relaxed) as *mut _);
-            let mut anchor = pt;
-            let mut orect = RECT::default();
-            let centered = !st.open_at_mouse && !owner.0.is_null() && GetWindowRect(owner, &mut orect).is_ok();
-            if centered {
-                anchor = POINT { x: (orect.left + orect.right) / 2, y: orect.top + (orect.bottom - orect.top) / 4 };
-            }
-            let (dpi, wa) = monitor_dpi(anchor);
-            if dpi != self.dpi {
-                self.rt = None;
-            }
-            self.dpi = dpi;
-            let s = self.s();
-            let w = (WIDTH * s).round() as i32;
-            let h = (self.height() * s).ceil() as i32;
-            // como FXConsole: la barra de búsqueda aparece justo bajo el cursor (el puntero queda sobre la lupa)
-            let (mut x, mut y) = if centered {
-                (anchor.x - w / 2, anchor.y)
-            } else {
-                (anchor.x - (20.0 * s) as i32, anchor.y - (SEARCH_H * s / 2.0) as i32)
-            };
-            self.place = Some((x, y, wa));
-            x = x.clamp(wa.left + 4, (wa.right - w - 4).max(wa.left + 4));
-            y = y.clamp(wa.top + 4, (wa.bottom - h - 4).max(wa.top + 4));
-            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 0, LWA_ALPHA);
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y - (8.0 * s) as i32, w, h, SWP_NOACTIVATE);
-            self.open_at = Some((Instant::now(), x, y));
-            self.start_anim();
-            set_border(self.hwnd, &self.theme, 2);
-            VISIBLE.store(true, Ordering::Relaxed);
-            self.shown_at = Instant::now();
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = SetFocus(Some(self.hwnd));
-            self.caret_on = true;
-            SetTimer(Some(self.hwnd), TIMER_CARET, GetCaretBlinkTime().max(300), None);
-            let _ = GetCursorPos(&mut pt);
-            self.last_mouse = (pt.x, pt.y);
-        }
+        let mouse = plat::cursor();
+        let owner = if st.open_at_mouse { None } else { plat::window_area(OWNER.load(Ordering::Relaxed)) };
+        let anchor = match owner {
+            Some(r) => Pt { x: r.center().x, y: r.top + r.h() / 4 },
+            None => mouse,
+        };
+        let (dpi, wa) = plat::monitor(anchor);
+        self.set_dpi(dpi);
+        let s = self.s();
+        let w = (WIDTH * s).round() as i32;
+        let h = (self.height() * s).ceil() as i32;
+        // como FXConsole: la barra de búsqueda aparece justo bajo el cursor (el puntero queda sobre la lupa)
+        let (mut x, mut y) = if owner.is_some() {
+            (anchor.x - w / 2, anchor.y)
+        } else {
+            (anchor.x - (20.0 * s) as i32, anchor.y - (SEARCH_H * s / 2.0) as i32)
+        };
+        self.place = Some((x, y, wa));
+        x = x.clamp(wa.left + 4, (wa.right - w - 4).max(wa.left + 4));
+        y = y.clamp(wa.top + 4, (wa.bottom - h - 4).max(wa.top + 4));
+        self.win.alpha(0);
+        self.win.place_top(x, y - (8.0 * s) as i32, w, h);
+        self.open_at = Some((Instant::now(), x, y));
+        self.start_anim();
+        self.win.look(&self.theme);
+        VISIBLE.store(true, Ordering::Relaxed);
+        self.shown_at = Instant::now();
+        self.win.show();
+        self.win.focus();
+        self.caret_on = true;
+        self.win.timer(TIMER_CARET, plat::caret_ms());
+        self.last_mouse = plat::cursor();
         self.invalidate();
     }
 
@@ -625,25 +483,17 @@ impl Ui {
             self.in_settings = false;
             settings_ui::leave();
         }
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIMER_CARET);
-            let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-            if restore_focus {
-                let prev = HWND(PREV_FG.load(Ordering::Relaxed) as *mut _);
-                let target = if !prev.0.is_null() && IsWindow(Some(prev)).as_bool() { prev } else { HWND(OWNER.load(Ordering::Relaxed) as *mut _) };
-                if !target.0.is_null() {
-                    let _ = SetForegroundWindow(target);
-                }
-            }
+        self.win.kill_timer(TIMER_CARET);
+        self.win.kill_timer(TIMER_ANIM);
+        self.win.hide();
+        if restore_focus {
+            plat::give_focus([PREV_FG.load(Ordering::Relaxed), OWNER.load(Ordering::Relaxed)]);
         }
     }
 
     fn flash(&mut self, msg: impl Into<String>, error: bool) {
         self.flash = Some((msg.into(), error));
-        unsafe {
-            SetTimer(Some(self.hwnd), TIMER_FLASH, 2600, None);
-        }
+        self.win.timer(TIMER_FLASH, 2600);
         self.invalidate();
     }
 
@@ -677,7 +527,7 @@ impl Ui {
             "frame-jpg" => self.frame(Cap::Jpg),
             "frame-saveas" => {
                 self.hide(false);
-                if let Some(p) = settings_ui::save_dialog(None, "frame.png", &[("PNG image", "*.png"), ("JPEG image", "*.jpg")]) {
+                if let Some(p) = plat::save_dialog(None, "frame.png", &[("PNG image", "png"), ("JPEG image", "jpg")]) {
                     push_job(Job::Capture(Cap::SaveAs(p)));
                 }
             }
@@ -687,7 +537,7 @@ impl Ui {
             }
             "frame-change-folder" => {
                 self.hide(false);
-                if let Some(p) = settings_ui::folder_dialog(None) {
+                if let Some(p) = plat::folder_dialog(None) {
                     self.with_settings(|s| s.capture_folder = p.display().to_string());
                     toast(&format!("Frames folder: {}", p.display()), false);
                 }
@@ -705,7 +555,7 @@ impl Ui {
         self.with_settings(|s| s.theme = id.to_string());
         self.theme = resolve_theme(id, &shared().settings);
         self.theme_id = id.to_string();
-        set_border(self.hwnd, &self.theme, 2);
+        self.win.look(&self.theme);
         self.flash(format!("Theme · {}", self.theme.name), false);
     }
 
@@ -796,11 +646,8 @@ impl Ui {
     // ---- menús
 
     fn screen_of(&self, x: f32, y: f32) -> (i32, i32) {
-        unsafe {
-            let mut r = RECT::default();
-            let _ = GetWindowRect(self.hwnd, &mut r);
-            (r.left + (x * self.s()) as i32, r.top + (y * self.s()) as i32)
-        }
+        let r = self.win.area();
+        (r.left + (x * self.s()) as i32, r.top + (y * self.s()) as i32)
     }
 
     fn run_menu(&mut self, items: Vec<MItem>, x: i32, y: i32) -> Option<u32> {
@@ -809,11 +656,8 @@ impl Ui {
         let g = self.g.clone();
         let r = menu::popup(&g, &t, self.dpi, items, x, y);
         self.in_menu = false;
-        unsafe {
-            if VISIBLE.load(Ordering::Relaxed) {
-                let _ = SetForegroundWindow(self.hwnd);
-                let _ = SetFocus(Some(self.hwnd));
-            }
+        if VISIBLE.load(Ordering::Relaxed) {
+            self.win.focus();
         }
         r
     }
@@ -822,7 +666,7 @@ impl Ui {
         let favs: Vec<MItem> = if st.favorites.is_empty() {
             vec![
                 MItem::item(0, "No favorites yet").enabled(false),
-                MItem::item(0, "Select an item and press Ctrl+F").icon('\u{E734}').enabled(false),
+                MItem::item(0, concat!("Select an item and press ", ctrl!("F"))).icon('\u{E734}').enabled(false),
             ]
         } else {
             st.favorites
@@ -856,19 +700,19 @@ impl Ui {
                 vec![
                     MItem::item(0, "Apply").hint("Enter"),
                     MItem::item(0, "Apply on adjustment layer").hint("Shift+Enter"),
-                    MItem::item(0, "Add to favorites").hint("Ctrl+F"),
-                    MItem::item(0, "Add alias").hint("Ctrl+Enter"),
-                    MItem::item(0, "Assign shortcut").hint("Ctrl+K"),
+                    MItem::item(0, "Add to favorites").hint(ctrl!("F")),
+                    MItem::item(0, "Add alias").hint(ctrl!("Enter")),
+                    MItem::item(0, "Assign shortcut").hint(ctrl!("K")),
                     MItem::item(0, "More options").hint("Right click"),
                     MItem::Sep,
-                    MItem::item(0, "Settings").hint("Ctrl+,"),
+                    MItem::item(0, "Settings").hint(ctrl!(",")),
                     MItem::item(0, "Close").hint("Esc"),
                 ],
             )
             .icon('\u{E765}'),
             MItem::Sep,
             MItem::item(20, "Reload effects & presets").icon('\u{E72C}'),
-            MItem::item(21, "Settings…").icon('\u{E713}').hint("Ctrl+,"),
+            MItem::item(21, "Settings…").icon('\u{E713}').hint(ctrl!(",")),
         ];
         (items, themes)
     }
@@ -918,20 +762,20 @@ impl Ui {
             items.push(MItem::item(2, "Apply on adjustment layer").hint("Shift+Enter").icon('\u{E81E}'));
         }
         items.push(MItem::Sep);
-        items.push(MItem::item(3, if fav { "Remove from favorites" } else { "Add to favorites" }).hint("Ctrl+F").icon(if fav { '\u{E735}' } else { '\u{E734}' }));
-        items.push(MItem::item(4, if alias.is_some() { "Edit alias…" } else { "Add alias…" }).hint(alias.as_deref().unwrap_or("Ctrl+Enter")).icon('\u{E8AC}'));
+        items.push(MItem::item(3, if fav { "Remove from favorites" } else { "Add to favorites" }).hint(ctrl!("F")).icon(if fav { '\u{E735}' } else { '\u{E734}' }));
+        items.push(MItem::item(4, if alias.is_some() { "Edit alias…" } else { "Add alias…" }).hint(alias.as_deref().unwrap_or(ctrl!("Enter"))).icon('\u{E8AC}'));
         if alias.is_some() {
             items.push(MItem::item(5, "Clear alias").icon('\u{E894}'));
         }
         if !is_cmd {
-            items.push(MItem::item(6, if sc.is_some() { "Change shortcut…" } else { "Set shortcut…" }).hint(sc.as_deref().unwrap_or("Ctrl+K")).icon('\u{E765}'));
+            items.push(MItem::item(6, if sc.is_some() { "Change shortcut…" } else { "Set shortcut…" }).hint(sc.as_deref().unwrap_or(ctrl!("K"))).icon('\u{E765}'));
             if sc.is_some() {
                 items.push(MItem::item(7, "Clear shortcut").icon('\u{E894}'));
             }
         }
         if let Kind::Preset { .. } = it.kind {
             items.push(MItem::Sep);
-            items.push(MItem::item(8, "Show in Explorer").icon('\u{E838}'));
+            items.push(MItem::item(8, plat::REVEAL).icon('\u{E838}'));
         }
         let (x, y) = at.unwrap_or_else(|| {
             let y = SEARCH_H + 1.0 + LIST_PAD + self.item_y(self.sel) - self.scroll + ROW;
@@ -957,7 +801,7 @@ impl Ui {
             8 => {
                 if let Kind::Preset { path } = &it.kind {
                     self.hide(false);
-                    let _ = std::process::Command::new("explorer").arg(format!("/select,{path}")).spawn();
+                    plat::reveal(path);
                 }
             }
             _ => {}
@@ -1049,24 +893,20 @@ impl Ui {
         self.start_anim();
     }
 
-    fn shortcut_key(&mut self, vk: u16) {
-        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-        let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
-        let mods = ctrl || shift || alt;
-        match VIRTUAL_KEY(vk) {
-            VK_ESCAPE if !mods => self.end_mode(),
-            VK_RETURN if !mods => self.commit_shortcut(),
-            VK_BACK | VK_DELETE if !mods => {
+    fn shortcut_key(&mut self, vk: u16, m: Mods) {
+        match vk {
+            keys::ESCAPE if !m.any() => self.end_mode(),
+            keys::RETURN if !m.any() => self.commit_shortcut(),
+            keys::BACK | keys::DELETE if !m.any() => {
                 if let Mode::Shortcut { combo, .. } = &mut self.mode {
                     *combo = None;
                 }
             }
-            VK_SHIFT | VK_CONTROL | VK_MENU | VK_LSHIFT | VK_RSHIFT | VK_LCONTROL | VK_RCONTROL | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN => {}
+            _ if keys::is_modifier(vk) => {}
             _ => {
-                let hk = settings::Hotkey { ctrl, shift, alt, vk };
+                let hk = settings::Hotkey::new(m, vk);
                 if settings::key_name(vk).is_some() && !hk.usable() {
-                    self.flash("Add Ctrl or Alt to that key (or use an F key)", true);
+                    self.flash(settings::NEEDS_MOD, true);
                 } else if settings::key_name(vk).is_some() {
                     self.flash = None;
                     if let Mode::Shortcut { combo, .. } = &mut self.mode {
@@ -1078,53 +918,63 @@ impl Ui {
         self.invalidate();
     }
 
-    fn key_down(&mut self, vk: u16) -> bool {
+    fn key_down(&mut self, vk: u16, m: Mods) -> bool {
         if matches!(self.mode, Mode::Shortcut { .. }) {
-            self.shortcut_key(vk);
+            self.shortcut_key(vk, m);
             return true;
         }
-        // Ctrl+Alt es AltGr: escribe un carácter (@, #, […), no es un atajo de la consola
-        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0 };
-        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-        if matches!(self.mode, Mode::Search) && crate::hotkey_matches(vk as u32) {
+        let (main, word) = (m.main(), m.word());
+        if matches!(self.mode, Mode::Search) && crate::hotkey_matches(vk, m) {
             self.hide(true);
             return true;
         }
         self.caret_on = true;
         let alias_mode = matches!(self.mode, Mode::Alias { .. });
-        match VIRTUAL_KEY(vk) {
-            VK_ESCAPE if alias_mode => self.end_mode(),
-            VK_ESCAPE => self.hide(true),
-            VK_RETURN if alias_mode => self.commit_alias(),
-            VK_RETURN if ctrl => self.start_alias(),
-            VK_RETURN => self.activate(shift),
-            VK_UP if !alias_mode => self.move_sel(-1),
-            VK_DOWN if !alias_mode => self.move_sel(1),
-            VK_TAB if !alias_mode => self.next_group(shift),
-            VK_PRIOR => self.move_sel(-(self.max_rows as i32 - 1)),
-            VK_NEXT => self.move_sel(self.max_rows as i32 - 1),
-            VK_APPS => self.item_menu(None),
-            VK_F10 if shift => self.item_menu(None),
-            VK_HOME => {
+        match vk {
+            keys::ESCAPE if alias_mode => self.end_mode(),
+            keys::ESCAPE => self.hide(true),
+            keys::RETURN if alias_mode => self.commit_alias(),
+            keys::RETURN if main => self.start_alias(),
+            keys::RETURN => self.activate(m.shift),
+            keys::UP if !alias_mode => self.move_sel(-1),
+            keys::DOWN if !alias_mode => self.move_sel(1),
+            keys::TAB if !alias_mode => self.next_group(m.shift),
+            keys::PRIOR => self.move_sel(-(self.max_rows as i32 - 1)),
+            keys::NEXT => self.move_sel(self.max_rows as i32 - 1),
+            keys::APPS => self.item_menu(None),
+            keys::F10 if m.shift => self.item_menu(None),
+            keys::HOME => {
                 self.select_all = false;
                 self.cursor = 0;
             }
-            VK_END => {
+            keys::END => {
                 self.select_all = false;
                 self.cursor = self.query.len();
             }
-            VK_LEFT => {
+            // Cmd+flecha en macOS: principio y final (en Windows `cmd` nunca está)
+            keys::LEFT if m.cmd => {
                 self.select_all = false;
-                self.cursor = if ctrl { self.word_left() } else { self.cursor.saturating_sub(1) };
+                self.cursor = 0;
             }
-            VK_RIGHT => {
+            keys::RIGHT if m.cmd => {
                 self.select_all = false;
-                self.cursor = if ctrl { self.word_right() } else { (self.cursor + 1).min(self.query.len()) };
+                self.cursor = self.query.len();
             }
-            VK_BACK => {
+            keys::LEFT => {
+                self.select_all = false;
+                self.cursor = if word { self.word_left() } else { self.cursor.saturating_sub(1) };
+            }
+            keys::RIGHT => {
+                self.select_all = false;
+                self.cursor = if word { self.word_right() } else { (self.cursor + 1).min(self.query.len()) };
+            }
+            keys::BACK => {
                 if self.select_all {
                     self.edit_start();
-                } else if ctrl {
+                } else if m.cmd {
+                    self.query.drain(..self.cursor);
+                    self.cursor = 0;
+                } else if word {
                     let from = self.word_left();
                     self.query.drain(from..self.cursor);
                     self.cursor = from;
@@ -1134,7 +984,7 @@ impl Ui {
                 }
                 self.after_edit();
             }
-            VK_DELETE => {
+            keys::DELETE => {
                 if self.select_all {
                     self.edit_start();
                 } else if self.cursor < self.query.len() {
@@ -1142,12 +992,12 @@ impl Ui {
                 }
                 self.after_edit();
             }
-            k if ctrl && k == VIRTUAL_KEY(b'A' as u16) => self.select_all = !self.query.is_empty(),
-            k if ctrl && !alias_mode && k == VIRTUAL_KEY(b'F' as u16) => self.toggle_favorite(),
-            k if ctrl && !alias_mode && k == VIRTUAL_KEY(b'K' as u16) => self.start_shortcut(),
-            k if ctrl && k == VIRTUAL_KEY(0xBC) => self.command("settings"),
-            k if ctrl && k == VIRTUAL_KEY(b'V' as u16) => {
-                if let Some(t) = clipboard_text() {
+            _ if main && vk == b'A' as u16 => self.select_all = !self.query.is_empty(),
+            _ if main && !alias_mode && vk == b'F' as u16 => self.toggle_favorite(),
+            _ if main && !alias_mode && vk == b'K' as u16 => self.start_shortcut(),
+            keys::COMMA if main => self.command("settings"),
+            _ if main && vk == b'V' as u16 => {
+                if let Some(t) = plat::clipboard_text() {
                     self.insert(t.lines().next().unwrap_or(""));
                 }
             }
@@ -1174,9 +1024,7 @@ impl Ui {
     // ---- animaciones
 
     fn start_anim(&mut self) {
-        unsafe {
-            SetTimer(Some(self.hwnd), TIMER_ANIM, 8, None);
-        }
+        self.win.timer(TIMER_ANIM, 8);
         self.invalidate();
     }
 
@@ -1201,11 +1049,9 @@ impl Ui {
         if let Some((t0, x, y)) = self.open_at {
             let p = (t0.elapsed().as_secs_f32() / 0.14).min(1.0);
             let e = 1.0 - (1.0 - p).powi(3);
-            unsafe {
-                let off = ((1.0 - e) * 8.0 * self.s()) as i32;
-                let _ = SetWindowPos(self.hwnd, None, x, y - off, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), (e * 255.0) as u8, LWA_ALPHA);
-            }
+            let off = ((1.0 - e) * 8.0 * self.s()) as i32;
+            self.win.move_to(x, y - off);
+            self.win.alpha((e * 255.0) as u8);
             if p >= 1.0 {
                 self.open_at = None;
             } else {
@@ -1231,26 +1077,15 @@ impl Ui {
     }
 
     fn paint(&mut self) {
-        if self.rt.is_none() {
-            self.rt = make_rt(&self.g, self.hwnd, self.dpi);
+        let Some((c, fresh)) = self.surface.begin(&self.g, self.win, self.dpi) else { return };
+        if fresh {
             self.logos.clear();
         }
-        let Some(rt) = self.rt.clone() else { return };
-        fit_rt(&rt, self.hwnd);
-        unsafe {
-            rt.BeginDraw();
-        }
-        self.paint_into(&rt);
-        unsafe {
-            if let Err(e) = rt.EndDraw(None, None) {
-                if e.code() == D2DERR_RECREATE_TARGET {
-                    self.rt = None;
-                }
-            }
-        }
+        self.paint_into(&c);
+        self.surface.end();
     }
 
-    fn paint_into(&mut self, rt: &ID2D1RenderTarget) {
+    fn paint_into(&mut self, rt: &Canvas) {
         if self.in_settings {
             settings_ui::paint(rt);
             return;
@@ -1312,21 +1147,13 @@ impl Ui {
                     };
                     p.text(&ph, &f.query, rect(qx + 3.0, 0.0, qmax, SEARCH_H), t.overlay, 1.0, Align::Left);
                 }
-                if let Some(l) = g.layout(&q, &f.query, qmax - qx, SEARCH_H) {
-                    unsafe {
-                        let (mut cx, mut cyy) = (0f32, 0f32);
-                        let mut hm = windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
-                        let _ = l.HitTestTextPosition(self.cursor as u32, false, &mut cx, &mut cyy, &mut hm);
-                        if self.select_all && !q.is_empty() {
-                            let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
-                            let _ = l.GetMetrics(&mut m);
-                            p.fill(rect(qx - 1.0, cy - 10.0, qx + m.width + 1.0, cy + 10.0), 3.0, t.accent, 0.35);
-                        }
-                        rt.DrawTextLayout(v2(qx, 0.0), &l, p.brush(t.text, 1.0), D2D1_DRAW_TEXT_OPTIONS_NONE);
-                        if self.caret_on && !self.select_all {
-                            p.line(qx + cx + 0.5, cy - 9.0, qx + cx + 0.5, cy + 9.0, t.accent, 1.0, 1.5);
-                        }
-                    }
+                let (cx, qw) = g.caret(&q, &f.query, qmax - qx, SEARCH_H, self.cursor);
+                if self.select_all && !q.is_empty() {
+                    p.fill(rect(qx - 1.0, cy - 10.0, qx + qw + 1.0, cy + 10.0), 3.0, t.accent, 0.35);
+                }
+                p.plain(&q, &f.query, qx, 0.0, qmax - qx, SEARCH_H, t.text);
+                if self.caret_on && !self.select_all {
+                    p.line(qx + cx + 0.5, cy - 9.0, qx + cx + 0.5, cy + 9.0, t.accent, 1.0, 1.5);
                 }
             }
         }
@@ -1436,10 +1263,10 @@ impl Ui {
         }
         let hints: Vec<(&str, &str)> = match &self.mode {
             Mode::Alias { .. } => vec![("Enter", "save"), ("Esc", "cancel")],
-            Mode::Shortcut { .. } => vec![("Enter", "save"), ("Bksp", "clear"), ("Esc", "cancel")],
+            Mode::Shortcut { .. } => vec![("Enter", "save"), (if cfg!(target_os = "macos") { "Delete" } else { "Bksp" }, "clear"), ("Esc", "cancel")],
             Mode::Search => {
                 let fav = self.selected_item().map(|i| st.is_favorite(&i.key)).unwrap_or(false);
-                let fav = ("Ctrl+F", if fav { "unfav" } else { "fav" });
+                let fav = (ctrl!("F"), if fav { "unfav" } else { "fav" });
                 match self.selected_item().map(|i| &i.kind) {
                     None => vec![],
                     Some(Kind::Command { .. }) => vec![("Enter", "run"), fav],
@@ -1514,87 +1341,67 @@ impl Ui {
             return;
         }
         self.toast_msg = (msg, error);
-        unsafe {
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let (dpi, wa) = monitor_dpi(pt);
-            if dpi != self.toast_dpi {
-                self.toast_rt = None;
-            }
-            self.toast_dpi = dpi;
-            let s = dpi / 96.0;
-            let w = (self.toast_width() * s).ceil() as i32;
-            let h = (TOAST_H * s).ceil() as i32;
-            // como un tooltip: abajo a la derecha del puntero
-            let mut x = pt.x + (14.0 * s) as i32;
-            let mut y = pt.y + (20.0 * s) as i32;
-            if x + w > wa.right - 4 {
-                x = pt.x - w - (8.0 * s) as i32;
-            }
-            if y + h > wa.bottom - 4 {
-                y = pt.y - h - (12.0 * s) as i32;
-            }
-            x = x.clamp(wa.left + 4, (wa.right - w - 4).max(wa.left + 4));
-            y = y.clamp(wa.top + 4, (wa.bottom - h - 4).max(wa.top + 4));
-            self.toast_alpha = 0;
-            self.toast_out = false;
-            let _ = SetLayeredWindowAttributes(self.toast_hwnd, COLORREF(0), 0, LWA_ALPHA);
-            let _ = SetWindowPos(self.toast_hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
-            set_border(self.toast_hwnd, &self.theme, 2);
-            let _ = ShowWindow(self.toast_hwnd, SW_SHOWNOACTIVATE);
-            let _ = InvalidateRect(Some(self.toast_hwnd), None, false);
-            let _ = KillTimer(Some(self.toast_hwnd), TIMER_TOAST);
-            SetTimer(Some(self.toast_hwnd), TIMER_FADE, 15, None);
+        let pt = plat::cursor();
+        let (dpi, wa) = plat::monitor(pt);
+        if dpi != self.toast_dpi {
+            self.toast_surface.reset();
         }
+        self.toast_dpi = dpi;
+        let s = dpi / 96.0;
+        let w = (self.toast_width() * s).ceil() as i32;
+        let h = (TOAST_H * s).ceil() as i32;
+        // como un tooltip: abajo a la derecha del puntero
+        let mut x = pt.x + (14.0 * s) as i32;
+        let mut y = pt.y + (20.0 * s) as i32;
+        if x + w > wa.right - 4 {
+            x = pt.x - w - (8.0 * s) as i32;
+        }
+        if y + h > wa.bottom - 4 {
+            y = pt.y - h - (12.0 * s) as i32;
+        }
+        x = x.clamp(wa.left + 4, (wa.right - w - 4).max(wa.left + 4));
+        y = y.clamp(wa.top + 4, (wa.bottom - h - 4).max(wa.top + 4));
+        self.toast_alpha = 0;
+        self.toast_out = false;
+        let tw = self.toast_win;
+        tw.alpha(0);
+        tw.place_top(x, y, w, h);
+        tw.look(&self.theme);
+        tw.show_inactive();
+        tw.invalidate();
+        tw.kill_timer(TIMER_TOAST);
+        tw.timer(TIMER_FADE, 15);
     }
 
     fn fade_step(&mut self) {
-        unsafe {
-            if self.toast_out {
-                self.toast_alpha -= 22;
-            } else {
-                self.toast_alpha += 40;
-            }
-            if self.toast_alpha >= 255 {
-                self.toast_alpha = 255;
-                let _ = KillTimer(Some(self.toast_hwnd), TIMER_FADE);
-                SetTimer(Some(self.toast_hwnd), TIMER_TOAST, if self.toast_msg.1 { 3200 } else { 1500 }, None);
-            }
-            if self.toast_alpha <= 0 {
-                self.toast_alpha = 0;
-                let _ = KillTimer(Some(self.toast_hwnd), TIMER_FADE);
-                let _ = ShowWindow(self.toast_hwnd, SW_HIDE);
-            }
-            let _ = SetLayeredWindowAttributes(self.toast_hwnd, COLORREF(0), self.toast_alpha as u8, LWA_ALPHA);
+        let tw = self.toast_win;
+        self.toast_alpha += if self.toast_out { -22 } else { 40 };
+        if self.toast_alpha >= 255 {
+            self.toast_alpha = 255;
+            tw.kill_timer(TIMER_FADE);
+            tw.timer(TIMER_TOAST, if self.toast_msg.1 { 3200 } else { 1500 });
         }
+        if self.toast_alpha <= 0 {
+            self.toast_alpha = 0;
+            tw.kill_timer(TIMER_FADE);
+            tw.hide();
+        }
+        tw.alpha(self.toast_alpha as u8);
     }
 
     fn fade_out(&mut self) {
-        unsafe {
-            let _ = KillTimer(Some(self.toast_hwnd), TIMER_TOAST);
-            self.toast_out = true;
-            SetTimer(Some(self.toast_hwnd), TIMER_FADE, 15, None);
-        }
+        self.toast_win.kill_timer(TIMER_TOAST);
+        self.toast_out = true;
+        self.toast_win.timer(TIMER_FADE, 15);
     }
 
     fn paint_toast(&mut self) {
-        if self.toast_rt.is_none() {
-            self.toast_rt = make_rt(&self.g, self.toast_hwnd, self.toast_dpi);
-        }
-        let Some(rt) = self.toast_rt.clone() else { return };
-        fit_rt(&rt, self.toast_hwnd);
-        unsafe { rt.BeginDraw() };
-        self.paint_toast_into(&rt);
-        unsafe {
-            if let Err(e) = rt.EndDraw(None, None) {
-                if e.code() == D2DERR_RECREATE_TARGET {
-                    self.toast_rt = None;
-                }
-            }
-        }
+        let Some((c, _)) = self.toast_surface.begin(&self.g, self.toast_win, self.toast_dpi) else { return };
+        self.paint_toast_into(&c);
+        self.toast_surface.end();
     }
 
-    fn paint_toast_into(&self, rt: &ID2D1RenderTarget) {
+    fn paint_toast_into(&self, rt: &Canvas) {
         let t = &self.theme;
         let g = &self.g;
         let f = &g.f;
@@ -1617,56 +1424,18 @@ impl Ui {
     }
 }
 
-fn clipboard_text() -> Option<String> {
-    unsafe {
-        OpenClipboard(None).ok()?;
-        let r = (|| {
-            let h = GetClipboardData(13 /* CF_UNICODETEXT */).ok()?;
-            let p = GlobalLock(HGLOBAL(h.0)) as *const u16;
-            if p.is_null() {
-                return None;
-            }
-            let mut n = 0;
-            while *p.add(n) != 0 && n < 4096 {
-                n += 1;
-            }
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
-            let _ = GlobalUnlock(HGLOBAL(h.0));
-            Some(s)
-        })();
-        let _ = CloseClipboard();
-        r
-    }
-}
+// ---------------------------------------------------------------------------------------------
+// Lo que llega de las ventanas (hilo de la interfaz). Las posiciones van en unidades de la ventana.
+//
+// Con un menú o un diálogo abierto la interfaz está ocupada y `with_ui` devuelve None: esos
+// mensajes no hacen nada.
 
-pub fn hi(lp: LPARAM) -> i32 {
-    ((lp.0 >> 16) & 0xFFFF) as i16 as i32
-}
-pub fn lo(lp: LPARAM) -> i32 {
-    (lp.0 & 0xFFFF) as i16 as i32
-}
-
-unsafe extern "system" fn console_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    std::panic::catch_unwind(|| console_msg(hwnd, msg, wp, lp)).unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wp, lp))
-}
-
-unsafe fn console_msg(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if settings_ui::active() {
-        if let Some(r) = settings_msg(hwnd, msg, wp, lp) {
-            return r;
-        }
-    }
-    match msg {
-        WM_APP_SHOW => {
-            with_ui(|u| u.show());
-            LRESULT(0)
-        }
-        WM_APP_HIDE => {
-            with_ui(|u| u.hide(true));
-            LRESULT(0)
-        }
-        WM_APP_TOAST => {
-            // con un menú o un diálogo abierto la interfaz está ocupada: el aviso espera, no se pierde
+pub fn on_msg(m: Msg) {
+    match m {
+        Msg::Show => drop(with_ui(|u| u.show())),
+        Msg::Hide => drop(with_ui(|u| u.hide(true))),
+        Msg::Toast => {
+            // ocupada: el aviso espera, no se pierde
             let shown = with_ui(|u| {
                 let next = PENDING_TOAST.lock().unwrap().take();
                 if let Some((m, e)) = next {
@@ -1674,240 +1443,186 @@ unsafe fn console_msg(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
             });
             if shown.is_none() {
-                SetTimer(Some(hwnd), TIMER_RETRY_TOAST, 150, None);
-            }
-            LRESULT(0)
-        }
-        WM_APP_SETTINGS => {
-            with_ui(|u| u.enter_settings(None));
-            LRESULT(0)
-        }
-        WM_APP_BACK => {
-            with_ui(|u| u.leave_settings());
-            LRESULT(0)
-        }
-        WM_APP_QUIT => {
-            settings_ui::leave();
-            PostQuitMessage(0);
-            LRESULT(0)
-        }
-        // Alt+F4: ocultar. Si se destruyera la ventana, la consola no volvería hasta reiniciar AE
-        WM_CLOSE => {
-            with_ui(|u| u.hide(true));
-            LRESULT(0)
-        }
-        WM_ERASEBKGND => LRESULT(1),
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            BeginPaint(hwnd, &mut ps);
-            with_ui(|u| u.paint());
-            let _ = EndPaint(hwnd, &ps);
-            LRESULT(0)
-        }
-        WM_ACTIVATE => {
-            if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                with_ui(|u| {
-                    if u.in_menu || MODAL.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if u.shown_at.elapsed().as_millis() > 150 {
-                        u.hide(false)
-                    } else {
-                        let _ = SetForegroundWindow(u.hwnd);
-                    }
-                });
-            }
-            LRESULT(0)
-        }
-        WM_MOUSEACTIVATE => LRESULT(MA_ACTIVATE as isize),
-        WM_TIMER => {
-            match wp.0 {
-                TIMER_CARET => {
-                    with_ui(|u| {
-                        u.caret_on = !u.caret_on;
-                        u.invalidate();
-                    });
-                }
-                TIMER_ANIM => {
-                    if !with_ui(|u| u.tick()).unwrap_or(false) {
-                        let _ = KillTimer(Some(hwnd), TIMER_ANIM);
-                    }
-                }
-                TIMER_RETRY_TOAST => {
-                    let _ = KillTimer(Some(hwnd), TIMER_RETRY_TOAST);
-                    post(WM_APP_TOAST);
-                }
-                TIMER_FLASH => {
-                    let _ = KillTimer(Some(hwnd), TIMER_FLASH);
-                    with_ui(|u| {
-                        u.flash = None;
-                        u.invalidate();
-                    });
-                }
-                _ => {}
-            }
-            LRESULT(0)
-        }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
-            if with_ui(|u| u.key_down(wp.0 as u16)).unwrap_or(false) {
-                LRESULT(0)
-            } else {
-                DefWindowProcW(hwnd, msg, wp, lp)
+                plat::retry(TIMER_RETRY_TOAST, 150);
             }
         }
-        WM_CHAR => {
-            let c = wp.0 as u32;
-            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0;
-            if c >= 0x20 && c != 0x7F && !ctrl {
-                if let Some(ch) = char::from_u32(c) {
-                    with_ui(|u| u.insert(&ch.to_string()));
-                }
-            }
-            LRESULT(0)
-        }
-        WM_SYSCHAR => LRESULT(0),
-        WM_MOUSEMOVE => {
+        Msg::Settings => drop(with_ui(|u| u.enter_settings(None))),
+        Msg::Back => drop(with_ui(|u| u.leave_settings())),
+        Msg::Quit => settings_ui::leave(),
+    }
+}
+
+pub fn on_paint(w: Which) {
+    match w {
+        Which::Console => drop(with_ui(|u| u.paint())),
+        Which::Toast => drop(with_ui(|u| u.paint_toast())),
+    }
+}
+
+pub fn on_timer(w: Which, id: usize) {
+    match (w, id) {
+        (Which::Toast, TIMER_TOAST) => drop(with_ui(|u| u.fade_out())),
+        (Which::Toast, TIMER_FADE) => drop(with_ui(|u| u.fade_step())),
+        (Which::Toast, _) => {}
+        (_, TIMER_CARET) => {
             with_ui(|u| {
-                let s = u.s();
-                let over = |u: &Ui| [u.btn_frame, u.btn_menu].map(|r| inside(&r, u.mouse.0, u.mouse.1));
-                let before = over(u);
-                u.mouse = (lo(lp) as f32 / s, hi(lp) as f32 / s);
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                if (pt.x, pt.y) != u.last_mouse {
-                    u.last_mouse = (pt.x, pt.y);
-                    if let Some(i) = u.flat_at(u.mouse.0, u.mouse.1) {
-                        if u.sel != i {
-                            u.sel = i;
-                            u.start_anim();
-                        }
-                    }
-                }
-                // el ratón solo cambia el dibujo al entrar o salir de un botón (o de fila, arriba)
-                if over(u) != before {
-                    u.invalidate();
-                }
-                let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-                let _ = TrackMouseEvent(&mut tme);
-            });
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            with_ui(|u| {
-                u.mouse = (-1.0, -1.0);
+                u.caret_on = !u.caret_on;
                 u.invalidate();
             });
-            LRESULT(0)
         }
-        WM_LBUTTONDOWN => {
+        (_, TIMER_ANIM) => {
             with_ui(|u| {
-                let s = u.s();
-                let (x, y) = (lo(lp) as f32 / s, hi(lp) as f32 / s);
-                let search = matches!(u.mode, Mode::Search);
-                if search && inside(&u.btn_menu, x, y) {
-                    u.main_menu();
-                } else if search && inside(&u.btn_frame, x, y) {
-                    u.frame(Cap::Default);
-                } else if let Some(i) = u.flat_at(x, y) {
-                    u.sel = i;
-                    if search {
-                        u.activate((wp.0 & 0x0004) != 0);
-                    }
+                if !u.tick() {
+                    u.win.kill_timer(TIMER_ANIM);
                 }
             });
-            LRESULT(0)
         }
-        WM_RBUTTONUP => {
+        (_, TIMER_RETRY_TOAST) => {
+            plat::stop_retry(TIMER_RETRY_TOAST);
+            plat::post(Msg::Toast);
+        }
+        (_, TIMER_FLASH) => {
             with_ui(|u| {
-                let s = u.s();
-                let (x, y) = (lo(lp) as f32 / s, hi(lp) as f32 / s);
-                if !matches!(u.mode, Mode::Search) {
-                    return;
-                }
-                if inside(&u.btn_frame, x, y) || inside(&u.btn_menu, x, y) {
-                    u.main_menu();
-                } else if let Some(i) = u.flat_at(x, y) {
-                    u.sel = i;
-                    u.invalidate();
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
-                    u.item_menu(Some((pt.x, pt.y)));
-                }
+                u.win.kill_timer(TIMER_FLASH);
+                u.flash = None;
+                u.invalidate();
             });
-            LRESULT(0)
         }
-        WM_MOUSEWHEEL => {
-            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
-            with_ui(|u| {
-                let view = u.list_h() - LIST_PAD * 2.0;
-                let max = (u.content_h - view).max(0.0);
-                u.scroll = (u.scroll - delta / 120.0 * ROW * 3.0).clamp(0.0, max);
-                u.start_anim();
-            });
-            LRESULT(0)
-        }
-        WM_DPICHANGED => LRESULT(0),
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
+        (_, settings_ui::TIMER_NOTE | settings_ui::TIMER_TAB) => settings_ui::timer(id),
+        _ => {}
     }
 }
 
-/// Mensajes de la consola mientras muestra los ajustes; None = tratamiento normal.
-unsafe fn settings_msg(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-    let s = with_ui(|u| u.s()).unwrap_or(1.0);
-    let (x, y) = (lo(lp) as f32 / s, hi(lp) as f32 / s);
-    match msg {
-        WM_MOUSEMOVE => {
-            settings_ui::mouse_move(x, y);
-            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-            let _ = TrackMouseEvent(&mut tme);
+/// La ventana perdió el foco: se cierra, salvo que lo tenga un menú o un diálogo suyo.
+pub fn on_inactive() {
+    with_ui(|u| {
+        if u.in_menu || MODAL.load(Ordering::Relaxed) {
+            return;
         }
-        WM_MOUSELEAVE => settings_ui::mouse_leave(),
-        WM_LBUTTONDOWN => settings_ui::click(x, y),
-        WM_RBUTTONUP | WM_CHAR | WM_SYSCHAR => {}
-        WM_MOUSEWHEEL => settings_ui::wheel(((wp.0 >> 16) & 0xFFFF) as i16 as f32),
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
-            if !settings_ui::key(wp.0 as u16) {
-                return Some(DefWindowProcW(hwnd, msg, wp, lp));
+        if u.shown_at.elapsed().as_millis() > 150 {
+            u.hide(false)
+        } else {
+            u.win.focus();
+        }
+    });
+}
+
+/// Tecla pulsada; devuelve si la usó.
+pub fn on_key(vk: u16) -> bool {
+    if settings_ui::active() {
+        return settings_ui::key(vk);
+    }
+    with_ui(|u| u.key_down(vk, plat::mods())).unwrap_or(false)
+}
+
+/// Texto escrito con el teclado.
+pub fn on_text(s: &str) {
+    if !settings_ui::active() && !plat::mods().main() && s.chars().any(|c| !c.is_control()) {
+        with_ui(|u| u.insert(s));
+    }
+}
+
+pub fn on_move(x: f32, y: f32) {
+    let s = with_ui(|u| u.s()).unwrap_or(1.0);
+    let (x, y) = (x / s, y / s);
+    if settings_ui::active() {
+        settings_ui::mouse_move(x, y);
+        return;
+    }
+    with_ui(|u| {
+        let over = |u: &Ui| [u.btn_frame, u.btn_menu].map(|r| inside(&r, u.mouse.0, u.mouse.1));
+        let before = over(u);
+        u.mouse = (x, y);
+        let pt = plat::cursor();
+        if pt != u.last_mouse {
+            u.last_mouse = pt;
+            if let Some(i) = u.flat_at(x, y) {
+                if u.sel != i {
+                    u.sel = i;
+                    u.start_anim();
+                }
             }
         }
-        WM_TIMER if wp.0 == settings_ui::TIMER_NOTE || wp.0 == settings_ui::TIMER_TAB => settings_ui::timer(wp.0),
-        _ => return None,
-    }
-    Some(LRESULT(0))
+        // el ratón solo cambia el dibujo al entrar o salir de un botón (o de fila, arriba)
+        if over(u) != before {
+            u.invalidate();
+        }
+    });
 }
 
-unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_ERASEBKGND => LRESULT(1),
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            BeginPaint(hwnd, &mut ps);
-            let _ = std::panic::catch_unwind(|| with_ui(|u| u.paint_toast()));
-            let _ = EndPaint(hwnd, &ps);
-            LRESULT(0)
-        }
-        WM_TIMER if wp.0 == TIMER_TOAST => {
-            with_ui(|u| u.fade_out());
-            LRESULT(0)
-        }
-        WM_TIMER if wp.0 == TIMER_FADE => {
-            with_ui(|u| u.fade_step());
-            LRESULT(0)
-        }
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_NCHITTEST => LRESULT(-1), // HTTRANSPARENT: los clics pasan a AE
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
+pub fn on_leave() {
+    if settings_ui::active() {
+        settings_ui::mouse_leave();
+        return;
     }
+    with_ui(|u| {
+        u.mouse = (-1.0, -1.0);
+        u.invalidate();
+    });
+}
+
+pub fn on_click(x: f32, y: f32, shift: bool) {
+    let s = with_ui(|u| u.s()).unwrap_or(1.0);
+    let (x, y) = (x / s, y / s);
+    if settings_ui::active() {
+        settings_ui::click(x, y);
+        return;
+    }
+    with_ui(|u| {
+        let search = matches!(u.mode, Mode::Search);
+        if search && inside(&u.btn_menu, x, y) {
+            u.main_menu();
+        } else if search && inside(&u.btn_frame, x, y) {
+            u.frame(Cap::Default);
+        } else if let Some(i) = u.flat_at(x, y) {
+            u.sel = i;
+            if search {
+                u.activate(shift);
+            }
+        }
+    });
+}
+
+pub fn on_right_click(x: f32, y: f32) {
+    if settings_ui::active() {
+        return;
+    }
+    with_ui(|u| {
+        let s = u.s();
+        let (x, y) = (x / s, y / s);
+        if !matches!(u.mode, Mode::Search) {
+            return;
+        }
+        if inside(&u.btn_frame, x, y) || inside(&u.btn_menu, x, y) {
+            u.main_menu();
+        } else if let Some(i) = u.flat_at(x, y) {
+            u.sel = i;
+            u.invalidate();
+            let pt = plat::cursor();
+            u.item_menu(Some((pt.x, pt.y)));
+        }
+    });
+}
+
+/// Rueda: muescas, positivo hacia arriba.
+pub fn on_wheel(d: f32) {
+    if settings_ui::active() {
+        settings_ui::wheel(d);
+        return;
+    }
+    with_ui(|u| {
+        let view = u.list_h() - LIST_PAD * 2.0;
+        let max = (u.content_h - view).max(0.0);
+        u.scroll = (u.scroll - d * ROW * 3.0).clamp(0.0, max);
+        u.start_anim();
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
-// Demo para ver el aspecto sin After Effects:
-// `rundll32 aeconsole.dll,AeConsoleRenderDemo <png> <tema> <vista> [consulta]`
-// vista: console | alias | shortcut | settings:<pestaña>
+// Demo para ver el aspecto sin After Effects: "<png> <tema> <vista> [consulta]"
+// vista: console | alias | shortcut | toast | toast-err | settings:<pestaña>
 
-#[no_mangle]
-pub unsafe extern "system" fn AeConsoleRenderDemo(_h: HWND, _i: HINSTANCE, cmd: *const u8, _show: i32) {
-    let line = std::ffi::CStr::from_ptr(cmd as *const _).to_string_lossy().into_owned();
+pub fn demo(line: &str) {
     let mut parts = line.splitn(4, ' ');
     let out = parts.next().unwrap_or("demo.png").to_string();
     let theme_id = parts.next().unwrap_or("catppuccin-mocha").to_string();
@@ -1951,43 +1666,8 @@ fn demo_data(theme_id: &str) {
     sh.ctx = crate::Context { comp: Some("Main Comp".into()), layers: 2 };
 }
 
-pub fn save_png(draw: impl FnOnce(&ID2D1RenderTarget), g: &Gfx, w: f32, h: f32, dpi: f32, out: &str) {
-    use windows::Win32::Graphics::Imaging::*;
-    use windows::Win32::System::Com::*;
-    unsafe {
-        let s = dpi / 96.0;
-        let (pw, ph) = ((w * s).ceil() as u32, (h * s).ceil() as u32);
-        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
-        let bmp = wic.CreateBitmap(pw, ph, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).unwrap();
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-            dpiX: dpi,
-            dpiY: dpi,
-            ..Default::default()
-        };
-        let rt = g.d2d.CreateWicBitmapRenderTarget(&bmp, &props).unwrap();
-        rt.BeginDraw();
-        draw(&rt);
-        let _ = rt.EndDraw(None, None);
-        let stream = wic.CreateStream().unwrap();
-        let wout: Vec<u16> = out.encode_utf16().chain(Some(0)).collect();
-        stream.InitializeFromFilename(PCWSTR(wout.as_ptr()), GENERIC_WRITE.0).unwrap();
-        let enc = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).unwrap();
-        enc.Initialize(&stream, WICBitmapEncoderNoCache).unwrap();
-        let mut frame = None;
-        enc.CreateNewFrame(&mut frame, std::ptr::null_mut()).unwrap();
-        let frame = frame.unwrap();
-        frame.Initialize(None).unwrap();
-        frame.WriteSource(&bmp, std::ptr::null()).unwrap();
-        frame.Commit().unwrap();
-        enc.Commit().unwrap();
-    }
-}
-
 fn render_demo(out: &str, theme_id: &str, view: &str, query: &str) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    plat::init_thread();
     demo_data(theme_id);
     if view == "apply-script" {
         // el script que se ejecutaría en AE para la clave `consulta` (para probarlo en AE a mano)
@@ -2003,13 +1683,13 @@ fn render_demo(out: &str, theme_id: &str, view: &str, query: &str) {
         settings_ui::demo(out, tab.trim_start_matches(':'));
         return;
     }
-    let mut ui = Ui::new(HWND::default(), HWND::default());
+    let mut ui = Ui::new(Win::default(), Win::default());
     ui.dpi = 192.0;
     if view == "toast" || view == "toast-err" {
         ui.toast_msg = if view == "toast" { ("S_Shake → Adjustment Layer 1".into(), false) } else { ("Select a layer first".into(), true) };
         let g = ui.g.clone();
         let w = ui.toast_width();
-        save_png(|rt| ui.paint_toast_into(rt), &g, w, TOAST_H, 192.0, out);
+        plat::save_png(|rt| ui.paint_toast_into(rt), &g, w, TOAST_H, 192.0, out);
         return;
     }
     ui.query = query.chars().collect();
@@ -2029,5 +1709,5 @@ fn render_demo(out: &str, theme_id: &str, view: &str, query: &str) {
     ui.mouse = (-1.0, -1.0);
     let g = ui.g.clone();
     let h = ui.height();
-    save_png(|rt| ui.paint_into(rt), &g, WIDTH, h, 192.0, out);
+    plat::save_png(|rt| ui.paint_into(rt), &g, WIDTH, h, 192.0, out);
 }
