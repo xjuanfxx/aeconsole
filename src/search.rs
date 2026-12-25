@@ -15,8 +15,22 @@ pub struct Item {
     pub kind: Kind,
     pub name: String,
     pub detail: String,
-    /// texto en minúsculas sobre el que se busca
+    /// nombre y detalle ya preparados para buscar (se usan con cada tecla)
+    name_ix: Text,
+    detail_ix: Text,
+}
+
+/// Un texto letra a letra: tal cual y normalizado (minúsculas sin acentos), con la misma longitud.
+#[derive(Clone, Debug)]
+pub struct Text {
+    orig: Vec<char>,
     lower: Vec<char>,
+}
+
+impl Text {
+    pub fn new(s: &str) -> Text {
+        Text { orig: s.chars().collect(), lower: lower_chars(s) }
+    }
 }
 
 impl Item {
@@ -26,8 +40,8 @@ impl Item {
             Kind::Preset { path } => format!("preset:{path}"),
             Kind::Command { id } => format!("cmd:{id}"),
         };
-        let lower = lower_chars(&name);
-        Item { key, kind, name, detail, lower }
+        let (name_ix, detail_ix) = (Text::new(&name), Text::new(&detail));
+        Item { key, kind, name, detail, name_ix, detail_ix }
     }
 }
 
@@ -39,9 +53,26 @@ pub struct Hit {
     pub marks: Vec<usize>,
 }
 
-/// minúsculas carácter a carácter (misma longitud que el original, para que las marcas cuadren)
+/// minúsculas sin acentos, carácter a carácter (misma longitud que el original, para que las marcas cuadren)
 pub fn lower_chars(s: &str) -> Vec<char> {
-    s.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
+    s.chars().map(|c| if c.is_ascii() { c.to_ascii_lowercase() } else { fold(c.to_lowercase().next().unwrap_or(c)) }).collect()
+}
+
+/// Quita el acento de las letras latinas: "correccion" encuentra "Corrección".
+fn fold(c: char) -> char {
+    match c {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' => 'a',
+        'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ę' => 'e',
+        'í' | 'ì' | 'î' | 'ï' | 'ī' => 'i',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ō' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' | 'ū' => 'u',
+        'ñ' | 'ń' => 'n',
+        'ç' | 'ć' | 'č' => 'c',
+        'ý' | 'ÿ' => 'y',
+        'š' | 'ś' => 's',
+        'ž' | 'ź' | 'ż' => 'z',
+        _ => c,
+    }
 }
 
 fn is_boundary(prev: Option<char>, c: char) -> bool {
@@ -53,11 +84,11 @@ fn is_boundary(prev: Option<char>, c: char) -> bool {
 
 /// Coincidencia difusa al estilo fzf (simplificada): todos los caracteres de la consulta en orden;
 /// premia inicio de palabra, rachas seguidas y el prefijo; penaliza huecos y nombres largos.
-pub fn fuzzy(query: &[char], name: &str, lower: &[char]) -> Option<(i32, Vec<usize>)> {
+pub fn fuzzy(query: &[char], text: &Text) -> Option<(i32, Vec<usize>)> {
     if query.is_empty() {
         return Some((0, vec![]));
     }
-    let orig: Vec<char> = name.chars().collect();
+    let (orig, lower) = (&text.orig[..], &text.lower[..]);
     // 1) coincidencia de subcadena: la mejor si existe
     if let Some(pos) = find_sub(lower, query) {
         let boundary = is_boundary(if pos == 0 { None } else { orig.get(pos - 1).copied() }, orig.get(pos).copied().unwrap_or(' '));
@@ -125,6 +156,8 @@ fn find_sub(hay: &[char], needle: &[char]) -> Option<usize> {
 
 /// Resultados ordenados para una consulta.
 pub fn search(items: &[Item], query: &str, st: &Settings) -> Vec<Hit> {
+    // los alias se guardan en minúsculas pero con sus acentos
+    let alias_key = st.aliases.get(&query.trim().to_lowercase());
     let q: String = lower_chars(query.trim()).into_iter().collect();
     let commands_only = q.starts_with('>');
     let q = q.trim_start_matches('>').trim();
@@ -134,20 +167,19 @@ pub fn search(items: &[Item], query: &str, st: &Settings) -> Vec<Hit> {
     // varias palabras: todas tienen que coincidir (en cualquier orden)
     let words: Vec<Vec<char>> = q.split_whitespace().map(|w| w.chars().collect()).collect();
     let whole: Vec<char> = q.chars().collect();
-    let alias_key = st.aliases.get(q).cloned();
 
     let mut hits: Vec<Hit> = Vec::new();
     for (index, it) in items.iter().enumerate() {
         if commands_only && !matches!(it.kind, Kind::Command { .. }) {
             continue;
         }
-        let mut best = fuzzy(&whole, &it.name, &it.lower);
+        let mut best = fuzzy(&whole, &it.name_ix);
         if best.is_none() && words.len() > 1 {
             let mut total = 0;
             let mut marks = vec![];
             let mut ok = true;
             for w in &words {
-                match fuzzy(w, &it.name, &it.lower) {
+                match fuzzy(w, &it.name_ix) {
                     Some((s, m)) => {
                         total += s;
                         marks.extend(m);
@@ -166,14 +198,13 @@ pub fn search(items: &[Item], query: &str, st: &Settings) -> Vec<Hit> {
         }
         // también por categoría (más flojo)
         if best.is_none() && !it.detail.is_empty() {
-            let dl = lower_chars(&it.detail);
-            if let Some((s, _)) = fuzzy(&whole, &it.detail, &dl) {
+            if let Some((s, _)) = fuzzy(&whole, &it.detail_ix) {
                 if s > 100 {
                     best = Some((s / 3, vec![]));
                 }
             }
         }
-        let is_alias = alias_key.as_deref() == Some(it.key.as_str());
+        let is_alias = alias_key == Some(&it.key);
         if best.is_none() && !is_alias {
             continue;
         }
@@ -195,7 +226,6 @@ pub fn search(items: &[Item], query: &str, st: &Settings) -> Vec<Hit> {
         hits.push(Hit { index, score, marks });
     }
     hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| items[a.index].name.len().cmp(&items[b.index].name.len())));
-    hits.truncate(200);
     hits
 }
 
@@ -230,6 +260,7 @@ pub fn grouped(items: &[Item], query: &str, st: &Settings) -> Vec<Group> {
             Kind::Preset { .. } => &mut pr,
             Kind::Command { .. } => &mut cm,
         };
+        // el tope es por apartado: que 200 efectos no dejen fuera a los presets
         if g.hits.len() < 60 {
             g.hits.push(h);
         }
@@ -266,4 +297,40 @@ fn empty_groups(items: &[Item], st: &Settings) -> Vec<Group> {
         out.push(Group { label: "Suggested", hits });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fx(name: &str) -> Item {
+        Item::new(Kind::Effect { match_name: name.into() }, name.into(), "Stylize".into())
+    }
+
+    #[test]
+    fn many_effects_do_not_hide_presets() {
+        let mut items: Vec<Item> = (0..400).map(|i| fx(&format!("Blur {i}"))).collect();
+        items.push(Item::new(Kind::Preset { path: "a.ffx".into() }, "My soft blur preset".into(), "User Presets".into()));
+        let g = grouped(&items, "blur", &Settings::default());
+        assert_eq!(g.iter().map(|g| (g.label, g.hits.len())).collect::<Vec<_>>(), [("Effects", 60), ("Presets", 1)]);
+    }
+
+    #[test]
+    fn accents_do_not_matter() {
+        let items = vec![fx("Corrección de color")];
+        for q in ["correccion", "corrección", "CORRECCIÓN"] {
+            let h = search(&items, q, &Settings::default());
+            assert_eq!(h.len(), 1, "{q}");
+            assert_eq!(h[0].marks, (0..10).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn alias_goes_first() {
+        let mut st = Settings::default();
+        st.aliases.insert("ñu".into(), "effect:Glow".into());
+        let items = vec![fx("Numbers"), fx("Glow")];
+        let h = search(&items, "Ñu", &st);
+        assert_eq!(items[h[0].index].name, "Glow");
+    }
 }

@@ -16,6 +16,8 @@ pub struct Settings {
     pub theme: String,
     /// Sin capas seleccionadas, crear una capa de ajuste para el efecto.
     pub adjustment_layer_when_nothing_selected: bool,
+    /// Al aplicar un efecto, traer al frente el panel Effect Controls con ese efecto seleccionado.
+    pub open_effect_controls: bool,
     /// Abrir junto al ratón (si no, centrada en la ventana de AE).
     pub open_at_mouse: bool,
     /// Filas visibles.
@@ -73,6 +75,7 @@ impl Default for Settings {
             hotkey: "Ctrl+Space".into(),
             theme: "catppuccin-mocha".into(),
             adjustment_layer_when_nothing_selected: true,
+            open_effect_controls: true,
             open_at_mouse: true,
             visible_rows: 12,
             show_obsolete: false,
@@ -107,23 +110,42 @@ pub fn mtime() -> Option<SystemTime> {
     std::fs::metadata(path()).and_then(|m| m.modified()).ok()
 }
 
-pub fn load() -> Settings {
-    match std::fs::read_to_string(path()) {
-        Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
-            crate::log(&format!("settings.json no válido ({e}); se usan los valores por defecto"));
-            Settings::default()
-        }),
-        Err(_) => {
-            let s = Settings::default();
-            save(&s);
-            s
+/// Ajustes desde JSON. El Bloc de notas y otros editores pueden dejar un BOM al principio.
+pub fn from_json(bytes: &[u8]) -> Result<Settings, String> {
+    let s = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())
+}
+
+/// Lee los ajustes (y crea el archivo si no existe). Si no se entiende, lo copia a
+/// settings.invalid.json para que lo escrito a mano no se pierda en el siguiente guardado.
+pub fn load() -> Result<Settings, String> {
+    let mut last = String::new();
+    for i in 0..3 {
+        if i > 0 {
+            // otro programa lo tiene abierto un momento
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        match std::fs::read(path()) {
+            Ok(b) => {
+                return from_json(&b).inspect_err(|_| {
+                    let _ = std::fs::copy(path(), dir().join("settings.invalid.json"));
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let s = Settings::default();
+                save(&s);
+                return Ok(s);
+            }
+            Err(e) => last = e.to_string(),
         }
     }
+    Err(last)
 }
 
 pub fn save(s: &Settings) {
     let _ = std::fs::create_dir_all(dir());
-    let tmp = dir().join("settings.json.tmp");
+    // un temporal por proceso: puede haber dos versiones de AE abiertas
+    let tmp = dir().join(format!("settings.{}.tmp", std::process::id()));
     if std::fs::write(&tmp, serde_json::to_vec_pretty(s).unwrap()).is_ok() {
         let _ = std::fs::rename(&tmp, path());
     }
@@ -163,6 +185,16 @@ pub struct Hotkey {
     pub shift: bool,
     pub alt: bool,
     pub vk: u16,
+}
+
+impl Hotkey {
+    /// ¿Se puede usar como atajo en todo AE? Una letra sola (o con Shift) dejaría de escribirse
+    /// en las capas de texto y los campos.
+    pub fn usable(&self) -> bool {
+        let fkey = (0x70..=0x87).contains(&self.vk);
+        let types = matches!(self.vk, 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x69 | 0xBA..=0xC0 | 0xDB..=0xDE);
+        self.ctrl || self.alt || fkey || (self.shift && !types)
+    }
 }
 
 const NAMED: &[(&str, u16)] = &[
@@ -223,4 +255,28 @@ pub fn parse_hotkey(s: &str) -> Option<Hotkey> {
         }
     }
     (hk.vk != 0).then_some(hk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_with_bom_and_missing_fields() {
+        let s = from_json("\u{feff}{\"theme\":\"nord\"}".as_bytes()).unwrap();
+        assert_eq!(s.theme, "nord");
+        assert!(s.open_effect_controls);
+        assert!(from_json(b"{ \"theme\": ").is_err());
+    }
+
+    #[test]
+    fn plain_keys_are_not_shortcuts() {
+        let ok = |s: &str| parse_hotkey(s).unwrap().usable();
+        for s in ["Ctrl+Space", "Shift+Space", "Ctrl+Alt+G", "Alt+1", "F8", "Shift+F8"] {
+            assert!(ok(s), "{s}");
+        }
+        for s in ["G", "Shift+G", "Shift+1", "Num5", "Shift+,", "Space"] {
+            assert!(!ok(s), "{s}");
+        }
+    }
 }

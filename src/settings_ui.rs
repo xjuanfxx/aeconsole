@@ -6,10 +6,11 @@ use crate::gfx::{inside, on, rect, Align, Gfx, Painter};
 use crate::settings::{self, Settings};
 use crate::theme::Theme;
 use crate::ui::{self, gfx, resolve_theme, set_border, theme_list};
-use crate::SHARED;
+use crate::shared;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -22,7 +23,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const W: f32 = 600.0;
-pub const H: f32 = 490.0;
+pub const H: f32 = 520.0;
 /// Temporizadores (en la ventana de la consola): aviso y animación de pestaña.
 pub const TIMER_NOTE: usize = 11;
 pub const TIMER_TAB: usize = 12;
@@ -70,7 +71,7 @@ struct SUi {
     g: Rc<Gfx>,
     dpi: f32,
     tab: usize,
-    st: Settings,
+    st: Arc<Settings>,
     theme: Theme,
     regions: Vec<(D2D_RECT_F, Act)>,
     mouse: (f32, f32),
@@ -111,7 +112,7 @@ pub fn enter(hwnd: HWND, dpi: f32, tab: Option<usize>) {
     {
         return;
     }
-    let st = SHARED.lock().unwrap().settings.clone();
+    let st = shared().settings.clone();
     let theme = resolve_theme(&st.theme, &st);
     SUI.with(|u| *u.borrow_mut() = Some(SUi::new(hwnd, dpi, tab.unwrap_or(0), st, theme)));
 }
@@ -244,7 +245,7 @@ pub fn refresh() {
 }
 
 impl SUi {
-    fn new(hwnd: HWND, dpi: f32, tab: usize, st: Settings, theme: Theme) -> SUi {
+    fn new(hwnd: HWND, dpi: f32, tab: usize, st: Arc<Settings>, theme: Theme) -> SUi {
         SUi {
             hwnd,
             g: gfx(),
@@ -263,7 +264,7 @@ impl SUi {
     }
 
     fn reload(&mut self) {
-        self.st = SHARED.lock().unwrap().settings.clone();
+        self.st = shared().settings.clone();
         self.theme = resolve_theme(&self.st.theme, &self.st);
         if !self.hwnd.0.is_null() {
             set_border(self.hwnd, &self.theme, 2);
@@ -278,14 +279,7 @@ impl SUi {
 
     /// Cambia los ajustes, los guarda y avisa al resto.
     fn change(&mut self, f: impl FnOnce(&mut Settings)) {
-        {
-            let mut sh = SHARED.lock().unwrap();
-            f(&mut sh.settings);
-            settings::save(&sh.settings);
-            sh.settings_mtime = settings::mtime();
-            crate::apply_bindings(&sh.settings);
-            crate::rebuild_items(&mut sh);
-        }
+        crate::change_settings(f);
         self.reload();
         self.invalidate();
     }
@@ -320,21 +314,19 @@ fn perform(a: Act) {
                 u.change(|s| match k {
                     "mouse" => s.open_at_mouse = !s.open_at_mouse,
                     "adj" => s.adjustment_layer_when_nothing_selected = !s.adjustment_layer_when_nothing_selected,
+                    "fxc" => s.open_effect_controls = !s.open_effect_controls,
                     "obsolete" => s.show_obsolete = !s.show_obsolete,
                     "toast" => s.show_toast = !s.show_toast,
                     "native" => s.native_logo = !s.native_logo,
                     _ => {}
                 })
             });
-            if k == "obsolete" {
-                crate::push_job(crate::Job::Reload);
-            }
         }
         Act::Step(k, d) => {
             with(|u| {
                 u.change(|s| match k {
                     "rows" => s.visible_rows = (s.visible_rows as i32 + d).clamp(4, 24) as usize,
-                    "jpg" => s.jpg_quality = (s.jpg_quality as i32 + d * 5).clamp(40, 100) as u32,
+                    "jpg" => s.jpg_quality = (s.jpg_quality as i32 + d * 5).clamp(50, 100) as u32,
                     _ => {}
                 })
             });
@@ -385,7 +377,7 @@ fn perform(a: Act) {
         Act::OpenVendors => {
             let d = crate::vendor::folder();
             let _ = std::fs::create_dir_all(&d);
-            let fx = SHARED.lock().unwrap().effects.clone();
+            let fx = shared().effects.clone();
             crate::vendor::write_detected(&fx);
             let _ = std::process::Command::new("explorer").arg(&d).spawn();
         }
@@ -397,14 +389,14 @@ fn perform(a: Act) {
         Act::OpenFolder => crate::capture::open_folder(),
         Act::Export => {
             if let Some(p) = modal(|| save_dialog(hwnd(), "AeConsole settings.json", &[("Settings", "*.json")])) {
-                let st = SHARED.lock().unwrap().settings.clone();
-                let ok = serde_json::to_string_pretty(&st).ok().and_then(|j| std::fs::write(&p, j).ok()).is_some();
+                let st = shared().settings.clone();
+                let ok = serde_json::to_string_pretty(&*st).ok().and_then(|j| std::fs::write(&p, j).ok()).is_some();
                 with(|u| u.set_note(if ok { format!("Exported to {}", p.display()) } else { "Could not write the file".into() }, !ok));
             }
         }
         Act::Import => {
             if let Some(p) = modal(|| open_dialog(hwnd(), &[("Settings", "*.json")])) {
-                match std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Settings>(&t).ok()) {
+                match std::fs::read(&p).ok().and_then(|t| settings::from_json(&t).ok()) {
                     Some(new) => {
                         with(|u| {
                             u.change(|s| *s = new);
@@ -457,10 +449,10 @@ fn record_key(vk: u16) -> bool {
             if settings::key_name(vk).is_none() {
                 return true;
             }
-            let combo = settings::format_hotkey(settings::Hotkey { ctrl, shift, alt, vk });
-            let is_fkey = (0x70..=0x87).contains(&vk);
-            if !mods && !is_fkey {
-                with(|u| u.set_note("Use at least one of Ctrl, Shift or Alt (or an F key)", true));
+            let hk = settings::Hotkey { ctrl, shift, alt, vk };
+            let combo = settings::format_hotkey(hk);
+            if !hk.usable() {
+                with(|u| u.set_note("Add Ctrl or Alt to that key (or use an F key)", true));
                 with(|u| u.invalidate());
                 return true;
             }
@@ -665,6 +657,9 @@ impl SUi {
                 let cy = c.row(x, right, y, "Adjustment layer if nothing is selected", "Otherwise effects need a selected layer", false);
                 c.switch(right - 30.0, cy - 9.0, st.adjustment_layer_when_nothing_selected, Act::Toggle("adj"));
                 y += ROWH;
+                let cy = c.row(x, right, y, "Open Effect Controls", "Brings the panel up after applying", false);
+                c.switch(right - 30.0, cy - 9.0, st.open_effect_controls, Act::Toggle("fxc"));
+                y += ROWH;
                 let cy = c.row(x, right, y, "Show obsolete effects", "Includes the Obsolete category", false);
                 c.switch(right - 30.0, cy - 9.0, st.show_obsolete, Act::Toggle("obsolete"));
                 y += ROWH;
@@ -735,7 +730,7 @@ impl SUi {
                 self.content_h = ((themes.len() + cols - 1) / cols) as f32 * (ch + gap);
             }
             2 => {
-                let items = SHARED.lock().unwrap().items.clone();
+                let items = shared().items.clone();
                 if st.favorites.is_empty() {
                     c.p.text("No favorites yet. Select an item in the console and press Ctrl+F.", &f.row, rect(x, top, right, top + 40.0), t.overlay, 1.0, Align::Left);
                 }
@@ -791,7 +786,7 @@ impl SUi {
                 self.content_h = n as f32 * LISTROW;
             }
             3 | 4 => {
-                let items = SHARED.lock().unwrap().items.clone();
+                let items = shared().items.clone();
                 let name_of = |k: &str| items.iter().find(|i| i.key == k).map(|i| i.name.clone()).unwrap_or_else(|| k.split_once(':').map(|x| x.1).unwrap_or(k).to_string());
                 let rows: Vec<(String, String, Act)> = if self.tab == 3 {
                     st.aliases.iter().map(|(a, k)| (a.clone(), name_of(k), Act::DelAlias(a.clone()))).collect()
@@ -971,7 +966,7 @@ pub fn folder_dialog(owner: Option<HWND>) -> Option<PathBuf> {
 
 pub fn demo(out: &str, tab: &str) {
     let tab = TABS.iter().position(|(n, _)| n.to_lowercase().starts_with(&tab.to_lowercase())).unwrap_or(0);
-    let st = SHARED.lock().unwrap().settings.clone();
+    let st = shared().settings.clone();
     let theme = resolve_theme(&st.theme, &st);
     let mut u = SUi::new(HWND::default(), 192.0, tab, st, theme);
     let g = u.g.clone();

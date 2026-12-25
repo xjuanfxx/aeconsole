@@ -1,6 +1,6 @@
 //! Capturas del fotograma actual de la composición (render nativo de AE) a archivo o al portapapeles.
 
-use crate::{ae, log, ui, SHARED};
+use crate::{ae, log, shared, ui};
 use std::path::{Path, PathBuf};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL};
@@ -11,7 +11,7 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
 pub fn folder() -> PathBuf {
-    let custom = SHARED.lock().unwrap().settings.capture_folder.clone();
+    let custom = shared().settings.capture_folder.clone();
     if !custom.trim().is_empty() {
         return PathBuf::from(custom);
     }
@@ -30,12 +30,12 @@ pub enum Mode {
     SaveAs(PathBuf),
 }
 
-/// En el hilo principal: AE guarda el frame actual como PNG temporal; un hilo aparte lo convierte y lo deja en su sitio.
+/// En el hilo principal: AE renderiza el frame actual en memoria; un hilo aparte lo convierte y lo deja en su sitio.
 pub fn run(mode: Mode) {
     // ojo: folder() también toma SHARED; llamarlo con el candado puesto congela el hilo principal
     let dir = folder();
     let (mode, quality, full) = {
-        let st = SHARED.lock().unwrap().settings.clone();
+        let st = shared().settings.clone();
         let m = match mode {
             Mode::Default => match st.capture_default.as_str() {
                 "jpg" => Mode::Jpg,
@@ -46,15 +46,15 @@ pub fn run(mode: Mode) {
         };
         (m, st.jpg_quality.clamp(50, 100), st.capture_resolution == "full")
     };
-    // nombre de archivo (comp + número de frame) y resolución de la comp (Full = 1,1; Half = 2,2…),
-    // consulta rápida sin renderizar
+    // nombre de archivo (comp + número de frame), resolución de la comp (Full = 1,1; Half = 2,2…)
+    // y su color de fondo; consulta rápida sin renderizar
     let info = ae::run_script(
         r#"(function(){var c=app.project.activeItem;if(!c||!(c instanceof CompItem))return "";
-var r=c.resolutionFactor;
-return c.name.replace(/[\\\/:*?"<>|]/g,"_")+"_"+("00000"+Math.round(c.time*c.frameRate)).slice(-5)+"\u0001"+r[0]+","+r[1];})()"#,
+var r=c.resolutionFactor,b=c.bgColor;
+return c.name.replace(/[\\\/:*?"<>|]/g,"_")+"_"+("00000"+Math.round(c.time*c.frameRate)).slice(-5)+"\u0001"+r[0]+","+r[1]+"\u0001"+b[0]+","+b[1]+","+b[2];})()"#,
     )
     .unwrap_or_default();
-    let mut parts = info.splitn(2, '\u{1}');
+    let mut parts = info.splitn(3, '\u{1}');
     let base = parts.next().filter(|b| !b.trim().is_empty()).unwrap_or("frame").to_string();
     let factor = parts
         .next()
@@ -63,9 +63,10 @@ return c.name.replace(/[\\\/:*?"<>|]/g,"_")+"_"+("00000"+Math.round(c.time*c.fra
         .map(|(x, y)| (x.clamp(1, 64), y.clamp(1, 64)))
         .filter(|_| !full)
         .unwrap_or((1, 1));
+    let rgb: Vec<u8> = parts.next().unwrap_or("").split(',').filter_map(|v| Some((v.trim().parse::<f32>().ok()?.clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
     // render nativo en el hilo principal, a la resolución de la comp
     // (si tarda, AE muestra su progreso con Cancelar)
-    let frame = match ae::render_active_frame(factor) {
+    let mut frame = match ae::render_active_frame(factor) {
         Ok(f) => f,
         Err(e) => {
             log(&format!("exportar frame: {e}"));
@@ -73,6 +74,9 @@ return c.name.replace(/[\\\/:*?"<>|]/g,"_")+"_"+("00000"+Math.round(c.time*c.fra
             return;
         }
     };
+    if let [r, g, b] = rgb[..] {
+        frame.bg = [b, g, r];
+    }
     // todo lo demás en memoria y en otro hilo: sin archivos temporales ni esperas
     std::thread::spawn(move || {
         let t0 = std::time::Instant::now();
@@ -130,7 +134,9 @@ fn encode(fr: &ae::Frame, dest: Option<&Path>, jpg: Option<f32>) -> windows::cor
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let bmp = f.CreateBitmapFromMemory(fr.width, fr.height, &GUID_WICPixelFormat32bppBGRA, fr.width * 4, &fr.bgra)?;
+        // JPG no tiene transparencia: sin esto los bordes suaves salen con dientes
+        let flat = jpg.map(|_| fr.flattened());
+        let bmp = f.CreateBitmapFromMemory(fr.width, fr.height, &GUID_WICPixelFormat32bppBGRA, fr.width * 4, flat.as_ref().unwrap_or(&fr.bgra))?;
         let (stream, mem): (IStream, Option<IStream>) = match dest {
             Some(d) => {
                 let ws = f.CreateStream()?;
@@ -187,7 +193,7 @@ fn global_from(bytes: &[u8]) -> windows::core::Result<HGLOBAL> {
 }
 
 /// Pone el frame en el portapapeles en dos formatos: "PNG" (con alfa, para Photoshop, Figma, navegadores…)
-/// y CF_DIB (para todo lo demás).
+/// y CF_DIB (opaco sobre el fondo de la comp, para todo lo demás).
 fn copy_frame(fr: &ae::Frame) -> Result<(), String> {
     let png = encode(fr, None, None).map_err(|e| e.to_string())?.ok_or("no PNG data")?;
     let (w, h) = (fr.width as usize, fr.height as usize);
@@ -202,8 +208,9 @@ fn copy_frame(fr: &ae::Frame) -> Result<(), String> {
     dib.extend_from_slice(&(fr.bgra.len() as u32).to_le_bytes());
     dib.extend_from_slice(&[0u8; 16]);
     let stride = w * 4;
+    let flat = fr.flattened();
     for row in (0..h).rev() {
-        dib.extend_from_slice(&fr.bgra[row * stride..(row + 1) * stride]);
+        dib.extend_from_slice(&flat[row * stride..(row + 1) * stride]);
     }
     unsafe {
         let mut opened = false;
@@ -246,7 +253,7 @@ pub fn self_test(dir: &str) {
             bgra[i + 3] = if x < w / 4 { 0 } else if x < w / 2 { 128 } else { 255 };
         }
     }
-    let fr = ae::Frame { width: w, height: h, bgra };
+    let fr = ae::Frame { width: w, height: h, bgra, bg: [0, 0, 0] };
     let d = PathBuf::from(dir);
     let _ = std::fs::create_dir_all(&d);
     let mut report = String::new();

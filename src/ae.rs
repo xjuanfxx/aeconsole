@@ -183,7 +183,8 @@ pub fn run_script(src: &str) -> Result<String, String> {
 
 /// Texto JS literal y seguro para meter en un script.
 pub fn js_str(s: &str) -> String {
-    serde_json::to_string(s).unwrap()
+    // JSON deja pasar estos dos separadores, pero en ExtendScript cortan la línea
+    serde_json::to_string(s).unwrap().replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -286,6 +287,23 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+    /// color de fondo de la comp (B, G, R), para los formatos sin transparencia
+    pub bg: [u8; 3],
+}
+
+impl Frame {
+    /// El frame opaco sobre el fondo de la comp, como se ve en el visor de AE.
+    pub fn flattened(&self) -> Vec<u8> {
+        let mut out = self.bgra.clone();
+        for px in out.chunks_exact_mut(4).filter(|p| p[3] != 255) {
+            let a = px[3] as u32;
+            for (c, bg) in px.iter_mut().zip(self.bg) {
+                *c = ((*c as u32 * a + bg as u32 * (255 - a) + 127) / 255) as u8;
+            }
+            px[3] = 255;
+        }
+        out
+    }
 }
 
 /// Renderiza el frame actual de la composición activa. SOLO desde el hilo principal de AE.
@@ -346,7 +364,7 @@ pub fn render_active_frame(factor: (i16, i16)) -> Result<Frame, String> {
                     dst[x * 4 + 3] = a;
                 }
             }
-            Ok(Frame { width: w as u32, height: h as u32, bgra })
+            Ok(Frame { width: w as u32, height: h as u32, bgra, bg: [0; 3] })
         })();
         let _ = (s.render.CheckinFrame)(receipt);
         out

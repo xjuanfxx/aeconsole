@@ -6,7 +6,7 @@ use crate::gfx::{inside, rect, v2, Align, Gfx, Painter};
 use crate::menu::{self, MItem};
 use crate::search::{self, Hit, Item, Kind};
 use crate::theme::{self, Theme};
-use crate::{push_job, settings, settings_ui, Job, SHARED};
+use crate::{change_settings, push_job, settings, settings_ui, shared, Job};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -38,6 +38,7 @@ const TIMER_TOAST: usize = 2;
 const TIMER_FLASH: usize = 3;
 const TIMER_FADE: usize = 4;
 const TIMER_ANIM: usize = 5;
+const TIMER_RETRY_TOAST: usize = 6;
 const TOAST_H: f32 = 34.0;
 
 // medidas en DIPs
@@ -141,14 +142,9 @@ fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     UI.with(|u| u.try_borrow_mut().ok().and_then(|mut u| u.as_mut().map(f)))
 }
 
-pub fn current_theme() -> Theme {
-    let sh = SHARED.lock().unwrap();
-    resolve_theme(&sh.settings.theme, &sh.settings)
-}
-
 pub fn resolve_theme(id: &str, st: &settings::Settings) -> Theme {
     if id == theme::AETINT_ID {
-        if let Some(t) = theme::from_aetint(theme::ae_is_light()) {
+        if let Some(t) = theme::aetint() {
             return t;
         }
     }
@@ -165,7 +161,7 @@ pub fn resolve_theme(id: &str, st: &settings::Settings) -> Theme {
 /// Todos los temas que se pueden elegir: (id, nombre).
 pub fn theme_list(st: &settings::Settings) -> Vec<(String, String)> {
     let mut v = vec![(theme::AETINT_ID.to_string(), "AeTint (live palette)".to_string())];
-    v.extend(theme::builtin().into_iter().map(|t| (t.id, t.name)));
+    v.extend(theme::builtin().iter().map(|t| (t.id.clone(), t.name.clone())));
     v.extend(st.custom_themes.iter().map(|t| (t.id.clone(), t.name.clone())));
     v
 }
@@ -320,7 +316,7 @@ struct Ui {
 
 impl Ui {
     fn new(hwnd: HWND, toast_hwnd: HWND) -> Ui {
-        let st = SHARED.lock().unwrap().settings.clone();
+        let st = shared().settings.clone();
         Ui {
             hwnd,
             toast_hwnd,
@@ -392,7 +388,7 @@ impl Ui {
     fn refilter(&mut self) {
         let q = self.query_string();
         let groups = {
-            let sh = SHARED.lock().unwrap();
+            let sh = shared();
             self.items = sh.items.clone();
             match &self.mode {
                 Mode::Search => search::grouped(&self.items, &q, &sh.settings),
@@ -533,7 +529,7 @@ impl Ui {
         self.in_settings = false;
         settings_ui::leave();
         // los ajustes pudieron cambiar (tema, filas, alias…)
-        let st = SHARED.lock().unwrap().settings.clone();
+        let st = shared().settings.clone();
         self.max_rows = st.visible_rows.clamp(4, 24);
         self.theme_id = st.theme.clone();
         self.theme = resolve_theme(&st.theme, &st);
@@ -558,7 +554,7 @@ impl Ui {
 
     fn show(&mut self) {
         let st = {
-            let mut sh = SHARED.lock().unwrap();
+            let mut sh = shared();
             crate::refresh_settings(&mut sh);
             sh.settings.clone()
         };
@@ -692,12 +688,7 @@ impl Ui {
             "frame-change-folder" => {
                 self.hide(false);
                 if let Some(p) = settings_ui::folder_dialog(None) {
-                    let mut sh = SHARED.lock().unwrap();
-                    sh.settings.capture_folder = p.display().to_string();
-                    settings::save(&sh.settings);
-                    sh.settings_mtime = settings::mtime();
-                    drop(sh);
-                    settings_ui::refresh();
+                    self.with_settings(|s| s.capture_folder = p.display().to_string());
                     toast(&format!("Frames folder: {}", p.display()), false);
                 }
             }
@@ -711,27 +702,15 @@ impl Ui {
     }
 
     fn set_theme(&mut self, id: &str) {
-        let name = {
-            let mut sh = SHARED.lock().unwrap();
-            sh.settings.theme = id.to_string();
-            settings::save(&sh.settings);
-            sh.settings_mtime = settings::mtime();
-            self.theme = resolve_theme(id, &sh.settings);
-            self.theme_id = id.to_string();
-            self.theme.name.clone()
-        };
+        self.with_settings(|s| s.theme = id.to_string());
+        self.theme = resolve_theme(id, &shared().settings);
+        self.theme_id = id.to_string();
         set_border(self.hwnd, &self.theme, 2);
-        settings_ui::refresh();
-        self.flash(format!("Theme · {name}"), false);
+        self.flash(format!("Theme · {}", self.theme.name), false);
     }
 
     fn with_settings<R>(&self, f: impl FnOnce(&mut settings::Settings) -> R) -> R {
-        let mut sh = SHARED.lock().unwrap();
-        let r = f(&mut sh.settings);
-        settings::save(&sh.settings);
-        sh.settings_mtime = settings::mtime();
-        crate::apply_bindings(&sh.settings);
-        drop(sh);
+        let r = change_settings(f);
         settings_ui::refresh();
         r
     }
@@ -744,7 +723,7 @@ impl Ui {
 
     fn start_alias(&mut self) {
         let Some(it) = self.selected_item().cloned() else { return };
-        let cur = SHARED.lock().unwrap().settings.alias_of(&it.key).map(String::from).unwrap_or_default();
+        let cur = shared().settings.alias_of(&it.key).map(String::from).unwrap_or_default();
         self.mode = Mode::Alias { key: it.key.clone(), name: it.name.clone() };
         self.query = cur.chars().collect();
         self.cursor = self.query.len();
@@ -758,7 +737,7 @@ impl Ui {
             self.flash("Shortcuts are for effects and presets", true);
             return;
         }
-        let cur = SHARED.lock().unwrap().settings.shortcut_of(&it.key).map(String::from);
+        let cur = shared().settings.shortcut_of(&it.key).map(String::from);
         self.mode = Mode::Shortcut { key: it.key.clone(), name: it.name.clone(), combo: cur };
         self.query.clear();
         self.cursor = 0;
@@ -793,7 +772,7 @@ impl Ui {
     fn commit_shortcut(&mut self) {
         let Mode::Shortcut { key, name, combo } = self.mode.clone() else { return };
         if let Some(c) = &combo {
-            let st = SHARED.lock().unwrap().settings.clone();
+            let st = shared().settings.clone();
             let p = settings::parse_hotkey(c).map(crate::pack);
             let global = settings::parse_hotkey(&st.hotkey).map(crate::pack) == p || settings::parse_hotkey(&st.frame_hotkey).map(crate::pack) == p;
             if global {
@@ -895,7 +874,7 @@ impl Ui {
     }
 
     fn main_menu(&mut self) {
-        let st = SHARED.lock().unwrap().settings.clone();
+        let st = shared().settings.clone();
         let (items, themes) = self.main_menu_items(&st);
         let (x, y) = self.screen_of(self.btn_menu.left, self.btn_menu.bottom + 4.0);
         let Some(id) = self.run_menu(items, x, y) else { return };
@@ -926,7 +905,7 @@ impl Ui {
 
     fn item_menu(&mut self, at: Option<(i32, i32)>) {
         let Some(it) = self.selected_item().cloned() else { return };
-        let st = SHARED.lock().unwrap().settings.clone();
+        let st = shared().settings.clone();
         let fav = st.is_favorite(&it.key);
         let alias = st.alias_of(&it.key).map(String::from);
         let sc = st.shortcut_of(&it.key).map(String::from);
@@ -1085,10 +1064,13 @@ impl Ui {
             }
             VK_SHIFT | VK_CONTROL | VK_MENU | VK_LSHIFT | VK_RSHIFT | VK_LCONTROL | VK_RCONTROL | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN => {}
             _ => {
-                if settings::key_name(vk).is_some() {
-                    let c = settings::format_hotkey(settings::Hotkey { ctrl, shift, alt, vk });
+                let hk = settings::Hotkey { ctrl, shift, alt, vk };
+                if settings::key_name(vk).is_some() && !hk.usable() {
+                    self.flash("Add Ctrl or Alt to that key (or use an F key)", true);
+                } else if settings::key_name(vk).is_some() {
+                    self.flash = None;
                     if let Mode::Shortcut { combo, .. } = &mut self.mode {
-                        *combo = Some(c);
+                        *combo = Some(settings::format_hotkey(hk));
                     }
                 }
             }
@@ -1101,7 +1083,8 @@ impl Ui {
             self.shortcut_key(vk);
             return true;
         }
-        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        // Ctrl+Alt es AltGr: escribe un carácter (@, #, […), no es un atajo de la consola
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0 };
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         if matches!(self.mode, Mode::Search) && crate::hotkey_matches(vk as u32) {
             self.hide(true);
@@ -1240,8 +1223,7 @@ impl Ui {
         if let Some(Kind::Command { id }) = self.selected_item().map(|i| &i.kind) {
             if let Some(t) = id.strip_prefix("theme:") {
                 if t != self.theme_id {
-                    let sh = SHARED.lock().unwrap();
-                    return resolve_theme(t, &sh.settings);
+                    return resolve_theme(t, &shared().settings);
                 }
             }
         }
@@ -1353,14 +1335,14 @@ impl Ui {
         // ---- lista
         let top = SEARCH_H + 1.0;
         let lh = self.list_h();
-        let st = SHARED.lock().unwrap().settings.clone();
+        let st = shared().settings.clone();
         if self.lines.is_empty() {
             let msg = if self.items.is_empty() { "Loading effects…".to_string() } else { format!("No results for “{}”", q.trim()) };
             p.text(&msg, &f.small, rect(0.0, top, WIDTH, top + lh), t.overlay, 1.0, Align::Center);
         }
         p.clip(rect(0.0, top, WIDTH, top + lh));
         let y0 = top + LIST_PAD - self.view_scroll;
-        let badges = st.vendor_badges.clone();
+        let badges = st.vendor_badges.as_str();
         let mut logos = std::mem::take(&mut self.logos);
         let palette = [t.accent, t.green, t.peach, t.yellow, t.red, t.accent.mix(t.green, 0.5), t.peach.mix(t.red, 0.5)];
         if !self.flat.is_empty() {
@@ -1466,7 +1448,7 @@ impl Ui {
             }
         };
         // izquierda: composición, o aviso si el atajo ya está en uso
-        let ctx = SHARED.lock().unwrap().ctx.clone();
+        let ctx = shared().ctx.clone();
         let (left, warn) = match &self.mode {
             Mode::Shortcut { combo: Some(c), key, .. } => match crate::binding_owner(c) {
                 Some(o) if st.shortcuts.get(c) != Some(key) => (format!("In use: {o}"), true),
@@ -1523,7 +1505,7 @@ impl Ui {
             return;
         }
         let show = {
-            let sh = SHARED.lock().unwrap();
+            let sh = shared();
             self.theme = resolve_theme(&sh.settings.theme, &sh.settings);
             self.theme_id = sh.settings.theme.clone();
             sh.settings.show_toast
@@ -1684,8 +1666,15 @@ unsafe fn console_msg(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             LRESULT(0)
         }
         WM_APP_TOAST => {
-            if let Some((m, e)) = PENDING_TOAST.lock().unwrap().take() {
-                with_ui(|u| u.show_toast(m, e));
+            // con un menú o un diálogo abierto la interfaz está ocupada: el aviso espera, no se pierde
+            let shown = with_ui(|u| {
+                let next = PENDING_TOAST.lock().unwrap().take();
+                if let Some((m, e)) = next {
+                    u.show_toast(m, e);
+                }
+            });
+            if shown.is_none() {
+                SetTimer(Some(hwnd), TIMER_RETRY_TOAST, 150, None);
             }
             LRESULT(0)
         }
@@ -1700,6 +1689,11 @@ unsafe fn console_msg(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_APP_QUIT => {
             settings_ui::leave();
             PostQuitMessage(0);
+            LRESULT(0)
+        }
+        // Alt+F4: ocultar. Si se destruyera la ventana, la consola no volvería hasta reiniciar AE
+        WM_CLOSE => {
+            with_ui(|u| u.hide(true));
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -1739,6 +1733,10 @@ unsafe fn console_msg(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         let _ = KillTimer(Some(hwnd), TIMER_ANIM);
                     }
                 }
+                TIMER_RETRY_TOAST => {
+                    let _ = KillTimer(Some(hwnd), TIMER_RETRY_TOAST);
+                    post(WM_APP_TOAST);
+                }
                 TIMER_FLASH => {
                     let _ = KillTimer(Some(hwnd), TIMER_FLASH);
                     with_ui(|u| {
@@ -1759,7 +1757,7 @@ unsafe fn console_msg(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         WM_CHAR => {
             let c = wp.0 as u32;
-            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0;
             if c >= 0x20 && c != 0x7F && !ctrl {
                 if let Some(ch) = char::from_u32(c) {
                     with_ui(|u| u.insert(&ch.to_string()));
@@ -1771,6 +1769,8 @@ unsafe fn console_msg(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_MOUSEMOVE => {
             with_ui(|u| {
                 let s = u.s();
+                let over = |u: &Ui| [u.btn_frame, u.btn_menu].map(|r| inside(&r, u.mouse.0, u.mouse.1));
+                let before = over(u);
                 u.mouse = (lo(lp) as f32 / s, hi(lp) as f32 / s);
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
@@ -1782,6 +1782,9 @@ unsafe fn console_msg(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                             u.start_anim();
                         }
                     }
+                }
+                // el ratón solo cambia el dibujo al entrar o salir de un botón (o de fila, arriba)
+                if over(u) != before {
                     u.invalidate();
                 }
                 let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
@@ -1929,20 +1932,21 @@ fn demo_data(theme_id: &str) {
         ("Optical Flares", "VIDEOCOPILOT OpticalFlares", "Video Copilot"),
         ("S_BlurOld", "S_BlurOld", "Obsolete"), ("Old Glow", "VIDEOCOPILOT OldGlow", "_Obsolete"),
     ];
-    let mut sh = SHARED.lock().unwrap();
+    let mut sh = shared();
     sh.effects = fx.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect();
     sh.presets = vec![
         ("Blur Fade In".into(), "x.ffx".into(), "Transitions - Dissolves".into()),
         ("Blur Out Soft".into(), "z.ffx".into(), "User Presets".into()),
         ("Glow Pulse".into(), "y.ffx".into(), "User Presets".into()),
     ];
-    sh.settings = settings::Settings::default();
-    sh.settings.theme = theme_id.to_string();
-    sh.settings.favorites = vec!["effect:ADBE Glo2".into(), "effect:ADBE Gaussian Blur 2".into()];
-    sh.settings.recent = vec!["effect:ADBE CurvesCustom".into(), "effect:ADBE Fill".into(), "effect:ADBE Drop Shadow".into()];
-    sh.settings.shortcuts.insert("Ctrl+Alt+G".into(), "effect:ADBE Gaussian Blur 2".into());
-    sh.settings.frame_hotkey = "Ctrl+Shift+F12".into();
-    sh.settings.show_obsolete = true;
+    let mut st = settings::Settings::default();
+    st.theme = theme_id.to_string();
+    st.favorites = vec!["effect:ADBE Glo2".into(), "effect:ADBE Gaussian Blur 2".into()];
+    st.recent = vec!["effect:ADBE CurvesCustom".into(), "effect:ADBE Fill".into(), "effect:ADBE Drop Shadow".into()];
+    st.shortcuts.insert("Ctrl+Alt+G".into(), "effect:ADBE Gaussian Blur 2".into());
+    st.frame_hotkey = "Ctrl+Shift+F12".into();
+    st.show_obsolete = true;
+    sh.settings = Arc::new(st);
     crate::rebuild_items(&mut sh);
     sh.ctx = crate::Context { comp: Some("Main Comp".into()), layers: 2 };
 }
@@ -1985,6 +1989,12 @@ fn render_demo(out: &str, theme_id: &str, view: &str, query: &str) {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     demo_data(theme_id);
+    if view == "apply-script" {
+        // el script que se ejecutaría en AE para la clave `consulta` (para probarlo en AE a mano)
+        let it = shared().items.iter().find(|i| i.key == query).cloned();
+        let _ = std::fs::write(out, it.and_then(|i| crate::apply_script(&i, theme_id == "adj", true, true)).unwrap_or_default());
+        return;
+    }
     if view == "capture-test" {
         crate::capture::self_test(out);
         return;

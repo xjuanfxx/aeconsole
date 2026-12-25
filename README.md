@@ -6,6 +6,8 @@ and menu commands to the selected layers.
 
 - Fuzzy search over every installed effect, animation preset and command
 - Apply to the selected layers, or on a new adjustment layer (Shift+Enter)
+- Effect Controls comes to the front with the new effect selected, ready to tweak
+  (can be turned off in Settings > General)
 - Favorites (Ctrl+F), aliases (Ctrl+Enter) and per-item shortcuts (Ctrl+K)
 - Quick frame export: PNG, JPG or clipboard, at the comp's resolution or Full
 - Themes (Catppuccin Mocha by default) and vendor badges per effect

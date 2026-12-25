@@ -3,6 +3,8 @@
 //! (%LOCALAPPDATA%\AeTint\config.json) y su modo claro/oscuro según el brillo de AE.
 
 use serde::{Deserialize, Serialize};
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rgb(pub f32, pub f32, pub f32);
@@ -111,7 +113,12 @@ const BUILTIN: &[(&str, &str, [&str; 13])] = &[
     ("ae-native", "After Effects", ["#232323","#1D1D1D","#161616","#383838","#454545","#7A7A7A","#A8A8A8","#E0E0E0","#2D8CEB","#4CAF50","#E8912D","#E6C14C","#E5484D"]),
 ];
 
-pub fn builtin() -> Vec<Theme> {
+pub fn builtin() -> &'static [Theme] {
+    static ALL: LazyLock<Vec<Theme>> = LazyLock::new(build_all);
+    &ALL
+}
+
+fn build_all() -> Vec<Theme> {
     BUILTIN
         .iter()
         .map(|(id, name, c)| {
@@ -160,8 +167,23 @@ pub fn aetint_config_path() -> Option<std::path::PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|b| std::path::PathBuf::from(b).join("AeTint").join("config.json"))
 }
 
+/// El tema de AeTint según el brillo actual de AE. Se pide en cada dibujo, así que solo se releen
+/// los dos archivos una vez por segundo.
+pub fn aetint() -> Option<Theme> {
+    static LAST: Mutex<Option<(Instant, Option<Theme>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, t)) = &*last {
+        if at.elapsed() < Duration::from_secs(1) {
+            return t.clone();
+        }
+    }
+    let t = from_aetint(ae_is_light());
+    *last = Some((Instant::now(), t.clone()));
+    t
+}
+
 /// Tema construido desde la paleta de AeTint (6 colores) → los 13 de AeConsole.
-pub fn from_aetint(light_mode: bool) -> Option<Theme> {
+fn from_aetint(light_mode: bool) -> Option<Theme> {
     let s = std::fs::read_to_string(aetint_config_path()?).ok()?;
     let cfg: AeTintConfig = serde_json::from_str(&s).ok()?;
     let p = if light_mode { cfg.light.as_ref().unwrap_or(&cfg.palette) } else { &cfg.palette };
@@ -194,8 +216,11 @@ pub fn from_aetint(light_mode: bool) -> Option<Theme> {
 }
 
 /// Brillo de la interfaz de AE (0 Darkest … 1 Light), desde su archivo de preferencias.
-pub fn ae_is_light() -> bool {
-    ae_prefs_path()
+fn ae_is_light() -> bool {
+    static PREFS: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    PREFS
+        .get_or_init(ae_prefs_path)
+        .as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| {
             let line = s.lines().find(|l| l.contains("User Interface Brightness"))?.to_string();

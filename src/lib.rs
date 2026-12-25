@@ -22,11 +22,21 @@ use settings::Settings;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, GetForegroundWindow, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, WH_KEYBOARD};
+
+/// Tamaño máximo del registro: al arrancar, si pasa de aquí, se guarda como aeconsole.old.log.
+const LOG_MAX: u64 = 512 * 1024;
+
+fn rotate_log() {
+    let p = settings::dir().join("aeconsole.log");
+    if std::fs::metadata(&p).map(|m| m.len() > LOG_MAX).unwrap_or(false) {
+        let _ = std::fs::rename(&p, settings::dir().join("aeconsole.old.log"));
+    }
+}
 
 pub fn log(msg: &str) {
     let d = settings::dir();
@@ -39,7 +49,8 @@ pub fn log(msg: &str) {
 
 /// Lo que comparten el hilo principal y el de la interfaz.
 pub struct Shared {
-    pub settings: Settings,
+    /// compartidos sin copiar: quien los necesita se lleva un `Arc` y suelta el candado
+    pub settings: Arc<Settings>,
     pub settings_mtime: Option<std::time::SystemTime>,
     pub items: Arc<Vec<Item>>,
     pub(crate) effects: Vec<(String, String, String)>,
@@ -54,9 +65,9 @@ pub struct Context {
     pub layers: u32,
 }
 
-pub static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(|| {
+static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(|| {
     Mutex::new(Shared {
-        settings: Settings::default(),
+        settings: Arc::new(Settings::default()),
         settings_mtime: None,
         items: Arc::new(vec![]),
         effects: vec![],
@@ -64,6 +75,33 @@ pub static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(|| {
         ctx: Context::default(),
     })
 });
+
+/// El estado compartido. Si otro hilo entró en pánico con el candado puesto, se sigue usando:
+/// mejor eso que dejar la consola inservible hasta reiniciar AE.
+///
+/// Reglas para no congelar AE: no llamar a `shared()` con el candado ya puesto, y si hacen falta
+/// los dos, SHARED va antes que BINDINGS.
+pub fn shared() -> MutexGuard<'static, Shared> {
+    SHARED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Cambia los ajustes y los guarda. Antes relee el archivo si otra copia de AE lo tocó, para no
+/// pisar sus cambios.
+pub fn change_settings<R>(f: impl FnOnce(&mut Settings) -> R) -> R {
+    let mut sh = shared();
+    refresh_settings(&mut sh);
+    let old = sh.settings.clone();
+    let r = f(Arc::make_mut(&mut sh.settings));
+    settings::save(&sh.settings);
+    sh.settings_mtime = settings::mtime();
+    apply_bindings(&sh.settings);
+    // la lista de elementos solo depende de estos dos ajustes
+    let themes = |s: &Settings| s.custom_themes.iter().map(|t| (t.id.clone(), t.name.clone())).collect::<Vec<_>>();
+    if sh.settings.show_obsolete != old.show_obsolete || themes(&sh.settings) != themes(&old) {
+        rebuild_items(&mut sh);
+    }
+    r
+}
 
 /// Trabajos para el hilo principal de AE.
 #[derive(Debug)]
@@ -76,8 +114,19 @@ pub enum Job {
 
 static JOBS: Mutex<VecDeque<(Job, std::time::Instant)>> = Mutex::new(VecDeque::new());
 
+fn jobs() -> MutexGuard<'static, VecDeque<(Job, std::time::Instant)>> {
+    JOBS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn push_job(j: Job) {
-    JOBS.lock().unwrap().push_back((j, std::time::Instant::now()));
+    {
+        let mut q = jobs();
+        // con AE ocupado, pulsar el atajo varias veces cuenta como una (si no, se abre y se cierra sola)
+        if matches!(j, Job::Open) && q.iter().any(|(k, _)| matches!(k, Job::Open)) {
+            return;
+        }
+        q.push_back((j, std::time::Instant::now()));
+    }
     ae::wake_main_thread();
     // despierta el bucle de mensajes de AE para que llame a los idle hooks enseguida
     let h = ae::cached_main_hwnd();
@@ -126,7 +175,7 @@ pub fn apply_bindings(st: &Settings) {
             v.push((pack(h), Bind::Apply(key.clone())));
         }
     }
-    *BINDINGS.lock().unwrap() = v;
+    *BINDINGS.lock().unwrap_or_else(|e| e.into_inner()) = v;
 }
 
 /// ¿Esta tecla (con los modificadores pulsados ahora) es el atajo de abrir la consola?
@@ -138,12 +187,12 @@ pub fn hotkey_matches(vk: u32) -> bool {
 /// Otro atajo ya usa esta combinación (para avisar en los ajustes).
 pub fn binding_owner(combo: &str) -> Option<String> {
     let p = pack(settings::parse_hotkey(combo)?);
-    let b = BINDINGS.lock().ok()?;
-    let (_, a) = b.iter().find(|(k, _)| *k == p)?;
+    // copiar y soltar BINDINGS antes de tocar SHARED: el hilo de AE los toma en el orden contrario
+    let a = BINDINGS.lock().ok()?.iter().find(|(k, _)| *k == p).map(|(_, a)| a.clone())?;
     Some(match a {
         Bind::Open => "Open console".into(),
         Bind::Frame => "Quick frame export".into(),
-        Bind::Apply(k) => SHARED.lock().ok()?.items.iter().find(|i| &i.key == k).map(|i| i.name.clone()).unwrap_or_else(|| k.clone()),
+        Bind::Apply(k) => shared().items.iter().find(|i| i.key == k).map(|i| i.name.clone()).unwrap_or(k),
     })
 }
 
@@ -186,14 +235,91 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
 pub fn refresh_settings(sh: &mut Shared) {
     let m = settings::mtime();
     if m.is_none() || m != sh.settings_mtime {
-        sh.settings = settings::load();
+        match settings::load() {
+            Ok(s) => sh.settings = Arc::new(s),
+            // archivo mal escrito: seguir con los ajustes que ya había (queda una copia del archivo)
+            Err(e) => log(&format!("settings.json no se pudo leer ({e}); si está mal escrito, hay una copia en settings.invalid.json")),
+        }
         sh.settings_mtime = settings::mtime();
         apply_bindings(&sh.settings);
-        sh.items = Arc::new(build_items(&sh.effects, &sh.presets, &sh.settings));
+        rebuild_items(sh);
     }
 }
 
-fn load_effects() -> Vec<(String, String, String)> {
+type Rows = Vec<(String, String, String)>;
+
+/// Lista de efectos guardada de otra sesión. Pedírsela a AE la primera vez lo para unos 3 segundos
+/// (algún plugin se carga entero solo por leer su nombre), así que se reutiliza mientras no cambien
+/// los plugins instalados. "Reload effects & presets" siempre la vuelve a pedir.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EffectCache {
+    /// resumen de los plugins con los que se hizo la lista
+    plugins: u64,
+    effects: Rows,
+}
+
+fn support_dir() -> Option<std::path::PathBuf> {
+    std::env::current_exe().ok()?.parent().map(|d| d.to_path_buf())
+}
+
+fn hash(v: impl std::hash::Hash) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut h = DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+fn effect_cache_path() -> Option<std::path::PathBuf> {
+    Some(settings::dir().join(format!("effects-{:016x}.json", hash(support_dir()?))))
+}
+
+/// Resumen de los plugins instalados: nombre, tamaño y fecha de cada .aex (y de los accesos directos,
+/// que AE sigue), más la versión y el idioma de AE.
+fn plugins_stamp() -> Option<u64> {
+    // C:\Program Files\Common Files → C:\Program Files\Adobe\Common\Plug-ins (compartidos con Premiere)
+    let common = std::env::var_os("CommonProgramW6432").or_else(|| std::env::var_os("ProgramFiles")).map(|pf| {
+        let pf = std::path::PathBuf::from(pf);
+        let root = if pf.ends_with("Common Files") { pf.parent().map(|p| p.to_path_buf()).unwrap_or(pf) } else { pf };
+        root.join(r"Adobe\Common\Plug-ins")
+    });
+    Some(stamp(&support_dir()?, common.as_deref()))
+}
+
+fn stamp(app: &std::path::Path, common: Option<&std::path::Path>) -> u64 {
+    fn add(p: &std::path::Path, m: &std::fs::Metadata, out: &mut Vec<(String, u64, Option<std::time::SystemTime>)>) {
+        out.push((p.display().to_string(), m.len(), m.modified().ok()));
+    }
+    fn scan(dir: &std::path::Path, depth: u32, out: &mut Vec<(String, u64, Option<std::time::SystemTime>)>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            // el tipo ya viene con el listado; solo hay que preguntar por los enlaces
+            if e.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && p.is_dir())) {
+                if depth < 12 {
+                    scan(&p, depth + 1, out);
+                }
+            } else if p.extension().is_some_and(|x| ["aex", "lnk"].iter().any(|k| x.eq_ignore_ascii_case(k))) {
+                if let Ok(m) = e.metadata() {
+                    add(&p, &m, out);
+                }
+            }
+        }
+    }
+    let mut v = vec![];
+    for f in ["AfterFX.exe", r"AMT\application.xml"] {
+        if let Ok(m) = std::fs::metadata(app.join(f)) {
+            add(&app.join(f), &m, &mut v);
+        }
+    }
+    scan(&app.join("Plug-ins"), 0, &mut v);
+    if let Some(c) = common {
+        scan(c, 0, &mut v);
+    }
+    v.sort();
+    hash(v)
+}
+
+fn load_effects() -> Rows {
     let script = r#"(function(){var e=app.effects,o=[];for(var i=0;i<e.length;i++){o.push(e[i].displayName+"\u0001"+e[i].matchName+"\u0001"+e[i].category);}return o.join("\u0002");})()"#;
     match ae::run_script(script) {
         Ok(s) => s
@@ -212,17 +338,18 @@ fn load_effects() -> Vec<(String, String, String)> {
     }
 }
 
+/// Busca los presets en disco. No usa ExtendScript, así que puede correr en cualquier hilo.
 fn load_presets(extra: &[String]) -> Vec<(String, String, String)> {
+    use windows::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
     let mut roots: Vec<(std::path::PathBuf, &str)> = vec![];
-    if let Ok(s) = ae::run_script(r#"Folder.appPackage.fsName+"\u0001"+Folder.myDocuments.fsName"#) {
-        let mut p = s.split('\u{1}');
-        if let (Some(app), Some(docs)) = (p.next(), p.next()) {
-            let app = std::path::PathBuf::from(app);
-            roots.push((app.join("Presets"), "Presets"));
-            // "Adobe After Effects 2027" → Documentos\Adobe\After Effects 2027\User Presets
-            if let Some(year) = app.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).and_then(|n| n.rsplit(' ').next()) {
-                roots.push((std::path::PathBuf::from(docs).join("Adobe").join(format!("After Effects {year}")).join("User Presets"), "User Presets"));
-            }
+    // …\Adobe After Effects 2027\Support Files\AfterFX.exe
+    if let Some(app) = support_dir() {
+        roots.push((app.join("Presets"), "Presets"));
+        let docs = unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None).ok().and_then(|p| p.to_string().ok()) };
+        // "Adobe After Effects 2027" → Documentos\Adobe\After Effects 2027\User Presets
+        let year = app.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).and_then(|n| n.rsplit(' ').next());
+        if let (Some(docs), Some(year)) = (docs, year) {
+            roots.push((std::path::PathBuf::from(docs).join("Adobe").join(format!("After Effects {year}")).join("User Presets"), "User Presets"));
         }
     }
     for e in extra {
@@ -234,6 +361,43 @@ fn load_presets(extra: &[String]) -> Vec<(String, String, String)> {
     }
     out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
     out
+}
+
+/// Lo que se puede preparar sin AE mientras arranca, para que la primera apertura sea inmediata.
+struct Ahead {
+    plugins: Option<u64>,
+    /// la lista guardada, si los plugins siguen siendo los mismos
+    effects: Option<Rows>,
+    presets: Rows,
+}
+
+static AHEAD: Mutex<Option<std::thread::JoinHandle<Ahead>>> = Mutex::new(None);
+
+fn load_ahead() {
+    let extra = shared().settings.extra_preset_folders.clone();
+    let work = move || {
+        let t0 = std::time::Instant::now();
+        let plugins = plugins_stamp();
+        let effects = effect_cache_path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice::<EffectCache>(&b).ok())
+            .filter(|c| Some(c.plugins) == plugins && !c.effects.is_empty())
+            .map(|c| c.effects);
+        let presets = load_presets(&extra);
+        log(&format!("preparado en {} ms (lista de efectos guardada: {})", t0.elapsed().as_millis(), if effects.is_some() { "sí" } else { "no" }));
+        Ahead { plugins, effects, presets }
+    };
+    *AHEAD.lock().unwrap_or_else(|e| e.into_inner()) = std::thread::Builder::new().name("AeConsole load".into()).spawn(work).ok();
+}
+
+fn save_effect_cache(effects: &Rows, plugins: Option<u64>) {
+    let (Some(plugins), Some(path), false) = (plugins, effect_cache_path(), effects.is_empty()) else { return };
+    if let Ok(j) = serde_json::to_vec(&EffectCache { plugins, effects: effects.clone() }) {
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, j).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
 }
 
 fn walk(root: &std::path::Path, dir: &std::path::Path, label: &str, out: &mut Vec<(String, String, String)>, depth: u32) {
@@ -291,15 +455,26 @@ pub fn build_items(effects: &[(String, String, String)], presets: &[(String, Str
 }
 
 fn ensure_loaded(force: bool) {
-    let need = force || SHARED.lock().unwrap().effects.is_empty();
+    let need = force || shared().effects.is_empty();
     if !need {
         return;
     }
-    let effects = load_effects();
-    let extra = SHARED.lock().unwrap().settings.extra_preset_folders.clone();
-    let presets = load_presets(&extra);
-    log(&format!("{} efectos, {} presets", effects.len(), presets.len()));
-    let mut sh = SHARED.lock().unwrap();
+    let t0 = std::time::Instant::now();
+    let ahead = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|_| !force).and_then(|h| h.join().ok());
+    let (plugins, cached, presets) = match ahead {
+        Some(a) => (a.plugins, a.effects, a.presets),
+        None => {
+            let extra = shared().settings.extra_preset_folders.clone();
+            (plugins_stamp(), None, load_presets(&extra))
+        }
+    };
+    let effects = cached.unwrap_or_else(|| {
+        let e = load_effects();
+        save_effect_cache(&e, plugins);
+        e
+    });
+    log(&format!("{} efectos, {} presets en {} ms", effects.len(), presets.len(), t0.elapsed().as_millis()));
+    let mut sh = shared();
     sh.effects = effects;
     sh.presets = presets;
     sh.items = Arc::new(build_items(&sh.effects, &sh.presets, &sh.settings));
@@ -325,84 +500,113 @@ function aecAdj(c, name, above){
   return l;
 }
 function aecTop(L){ var t = L[0]; for (var i=1;i<L.length;i++) if (L[i].index < t.index) t = L[i]; return t; }
+function aecSelect(c, L){
+  for (var j=1;j<=c.numLayers;j++) c.layer(j).selected = false;
+  for (var i=0;i<L.length;i++) try { L[i].selected = true; } catch(e) {}
+}
+function aecUndo(c, made, keep){
+  try { made.source.remove(); } catch(e) { try { made.remove(); } catch(e2) {} }
+  aecSelect(c, keep);
+}
+function aecPick(l, fx){
+  try {
+    var s = l.selectedProperties;
+    for (var i=0;i<s.length;i++) s[i].selected = false;
+    l.selected = true; fx.selected = true;
+  } catch(e) {}
+}
+function aecDone(nm, hit, total){
+  var n = hit.length, where = n+" layers";
+  // sin ternarios encadenados: ExtendScript los agrupa por la izquierda
+  if (n<total) where = n+" of "+total+" layers";
+  else if (n==1) where = hit[0].name;
+  return "OK:"+nm+" → "+where;
+}
 "#;
 
-fn apply(key: &str, adjustment: bool) -> Result<String, String> {
-    let (item_name, body) = {
-        let sh = SHARED.lock().unwrap();
-        let it = sh.items.iter().find(|i| i.key == key).cloned().ok_or("item not found")?;
-        let adj_empty = sh.settings.adjustment_layer_when_nothing_selected;
-        let body = match &it.kind {
-            Kind::Effect { match_name } => format!(
-                r#"
-var mn={mn}, nm={nm}, forceAdj={fa}, adjEmpty={ae};
+/// El script que aplica un efecto o un preset. Devuelve "OK:<aviso>" o "ERR:<motivo>".
+/// Con `pick`, el efecto nuevo queda seleccionado, como al aplicarlo desde Effects & Presets.
+fn apply_script(it: &Item, adjustment: bool, adj_empty: bool, pick: bool) -> Option<String> {
+    let nm = ae::js_str(&it.name);
+    let body = match &it.kind {
+        Kind::Effect { match_name } => format!(
+            r#"
+var mn={mn}, nm={nm}, forceAdj={adjustment}, adjEmpty={adj_empty}, pick={pick};
 var c=app.project.activeItem;
 if(!c||!(c instanceof CompItem)) return "ERR:Open a composition first";
-var L=c.selectedLayers, out=[], n=0;
+var L=c.selectedLayers, keep=L, hit=[], made=null;
+if (!forceAdj && L.length==0 && !adjEmpty) return "ERR:Select a layer first";
 app.beginUndoGroup("AeConsole: "+nm);
 try {{
-  if (forceAdj) L=[aecAdj(c, nm, L.length?aecTop(L):null)];
-  else if (L.length==0) {{ if(!adjEmpty) return "ERR:Select a layer first"; L=[aecAdj(c, nm, null)]; }}
+  if (forceAdj || L.length==0) L=[made=aecAdj(c, nm, L.length?aecTop(L):null)];
   for (var i=0;i<L.length;i++) {{
     var fx=L[i].property("ADBE Effect Parade");
-    if (fx && fx.canAddProperty(mn)) {{ fx.addProperty(mn); n++; }}
+    if (fx && fx.canAddProperty(mn)) {{ var e=fx.addProperty(mn); hit.push(L[i]); if (pick) aecPick(L[i], e); }}
   }}
-}} finally {{ app.endUndoGroup(); }}
-if (n==0) return "ERR:"+nm+" can't be applied to this layer";
-return "OK:"+nm+" → "+(n==1?L[0].name:n+" layers");
+}} finally {{
+  if (made && !hit.length) aecUndo(c, made, keep);
+  app.endUndoGroup();
+}}
+if (!hit.length) return "ERR:"+nm+" can't be applied to "+(L.length>1?"these layers":"this layer");
+return aecDone(nm, hit, L.length);
 "#,
-                mn = ae::js_str(match_name),
-                nm = ae::js_str(&it.name),
-                fa = adjustment,
-                ae = adj_empty
-            ),
-            Kind::Preset { path } => format!(
-                r#"
-var f=new File({p}), nm={nm}, forceAdj={fa}, adjEmpty={ae};
+            mn = ae::js_str(match_name),
+        ),
+        Kind::Preset { path } => format!(
+            r#"
+var f=new File({p}), nm={nm}, forceAdj={adjustment}, adjEmpty={adj_empty};
 if(!f.exists) return "ERR:Preset file not found";
 var c=app.project.activeItem;
 if(!c||!(c instanceof CompItem)) return "ERR:Open a composition first";
-var L=c.selectedLayers, n=0, keep=[];
-for (var i=0;i<L.length;i++) keep.push(L[i]);
+var L=c.selectedLayers, keep=L, hit=[], made=null;
+if (!forceAdj && L.length==0 && !adjEmpty) return "ERR:Select a layer first";
 app.beginUndoGroup("AeConsole: "+nm);
 try {{
-  if (forceAdj) L=[aecAdj(c, nm, L.length?aecTop(L):null)];
-  else if (L.length==0) {{ if(!adjEmpty) return "ERR:Select a layer first"; L=[aecAdj(c, nm, null)]; }}
+  if (forceAdj || L.length==0) L=[made=aecAdj(c, nm, L.length?aecTop(L):null)];
   for (var i=0;i<L.length;i++) {{
-    for (var j=1;j<=c.numLayers;j++) c.layer(j).selected=false;
-    L[i].selected=true;
-    L[i].applyPreset(f); n++;
+    aecSelect(c, [L[i]]);
+    L[i].applyPreset(f); hit.push(L[i]);
   }}
-  for (var j=1;j<=c.numLayers;j++) c.layer(j).selected=false;
-  for (var i=0;i<keep.length;i++) try{{keep[i].selected=true;}}catch(e){{}}
-}} finally {{ app.endUndoGroup(); }}
-return "OK:"+nm+" → "+(n==1?L[0].name:n+" layers");
+}} finally {{
+  if (made && !hit.length) aecUndo(c, made, keep);
+  else if (L.length>1) aecSelect(c, keep);
+  app.endUndoGroup();
+}}
+return aecDone(nm, hit, L.length);
 "#,
-                p = ae::js_str(path),
-                nm = ae::js_str(&it.name),
-                fa = adjustment,
-                ae = adj_empty
-            ),
-            Kind::Command { .. } => return Err("not an effect".into()),
-        };
-        (it.name, body)
+            p = ae::js_str(path),
+        ),
+        Kind::Command { .. } => return None,
     };
-    let script = format!("(function(){{{JS_HELPERS}\n{body}}})()");
-    let r = ae::run_script(&script).map_err(|e| format!("{item_name}: {e}"))?;
-    if let Some(m) = r.strip_prefix("ERR:") {
-        Err(m.to_string())
-    } else {
-        let mut sh = SHARED.lock().unwrap();
-        sh.settings.bump(key);
-        settings::save(&sh.settings);
-        sh.settings_mtime = settings::mtime();
-        Ok(r.trim_start_matches("OK:").to_string())
+    Some(format!("(function(){{{JS_HELPERS}\n{body}}})()"))
+}
+
+/// Trae al frente el panel Effect Controls (Layer > Open Effect Controls). No es el de F3, que lo
+/// cierra si ya estaba a la vista. El nombre del menú solo coincide con AE en inglés; el número es el
+/// mismo en 24.4, 26.5 y 27.0.
+const OPEN_EFFECT_CONTROLS: &str = r#"(function(){app.executeCommand(app.findMenuCommandId("Open Effect Controls")||3734);})()"#;
+
+fn apply(key: &str, adjustment: bool) -> Result<String, String> {
+    // un atajo de efecto se puede pulsar antes de abrir la consola por primera vez
+    ensure_loaded(false);
+    let (item, st) = {
+        let sh = shared();
+        (sh.items.iter().find(|i| i.key == key).cloned().ok_or("That effect or preset is no longer available")?, sh.settings.clone())
+    };
+    let script = apply_script(&item, adjustment, st.adjustment_layer_when_nothing_selected, st.open_effect_controls).ok_or("not an effect")?;
+    let r = ae::run_script(&script).map_err(|e| format!("{}: {e}", item.name))?;
+    match r.strip_prefix("OK:") {
+        Some(m) => {
+            change_settings(|s| s.bump(key));
+            Ok(m.to_string())
+        }
+        None => Err(r.trim_start_matches("ERR:").to_string()),
     }
 }
 
 fn run_jobs() {
     loop {
-        let job = JOBS.lock().unwrap().pop_front();
+        let job = jobs().pop_front();
         let Some((job, queued)) = job else { break };
         let wait = queued.elapsed().as_millis();
         let start = std::time::Instant::now();
@@ -419,22 +623,29 @@ fn run_jobs() {
                     continue;
                 }
                 {
-                    let mut sh = SHARED.lock().unwrap();
+                    let mut sh = shared();
                     refresh_settings(&mut sh);
                 }
                 ensure_loaded(false);
                 let ctx = query_context();
-                SHARED.lock().unwrap().ctx = ctx;
+                shared().ctx = ctx;
                 ui::show(ae::main_hwnd() as isize);
             }
             Job::Apply { key, adjustment } => match apply(&key, adjustment) {
-                Ok(m) => ui::toast(&m, false),
+                Ok(m) => {
+                    ui::toast(&m, false);
+                    if shared().settings.open_effect_controls {
+                        if let Err(e) = ae::run_script(OPEN_EFFECT_CONTROLS) {
+                            log(&format!("Effect Controls: {e}"));
+                        }
+                    }
+                }
                 Err(e) => ui::toast(&e, true),
             },
             Job::Capture(m) => capture::run(m),
             Job::Reload => {
                 ensure_loaded(true);
-                let n = SHARED.lock().unwrap().items.len();
+                let n = shared().items.len();
                 ui::toast(&format!("Reloaded · {n} items"), false);
             }
         }
@@ -457,7 +668,7 @@ unsafe extern "C" fn idle_hook(_: *mut core::ffi::c_void, _: *mut core::ffi::c_v
     let _ = std::panic::catch_unwind(run_jobs);
     if !max_sleep.is_null() {
         // como mucho 40 ms entre llamadas, para que los atajos respondan rápido
-        let busy = !JOBS.lock().map(|j| j.is_empty()).unwrap_or(true);
+        let busy = !jobs().is_empty();
         *max_sleep = if busy { 0 } else { (*max_sleep).clamp(0, 40) };
     }
     0
@@ -506,6 +717,7 @@ unsafe extern "C" fn death_hook(_: *mut core::ffi::c_void, _: *mut core::ffi::c_
 /// `A_Err EntryPointFunc(SPBasicSuite*, A_long major, A_long minor, AEGP_PluginID, AEGP_GlobalRefcon*)`
 #[no_mangle]
 pub unsafe extern "C" fn EntryPointFunc(basic: *const ae::SPBasicSuite, major: i32, minor: i32, id: i32, _refcon: *mut *mut core::ffi::c_void) -> i32 {
+    rotate_log();
     log(&format!("EntryPointFunc(basic={basic:p}, major={major}, minor={minor}, id={id})"));
     // AE 2027 puede llamar a la entrada con argumentos que no son los de un AEGP: no tocar nada que no sea válido
     if !readable(basic as *const u8, std::mem::size_of::<ae::SPBasicSuite>()) || !executable((*basic).AcquireSuite as *const u8) {
@@ -562,9 +774,10 @@ unsafe fn init(basic: *const ae::SPBasicSuite, id: i32) -> Result<(), String> {
     COMMAND_SUITE.store(cmd as *const _ as isize, Ordering::Relaxed);
 
     {
-        let mut sh = SHARED.lock().unwrap();
+        let mut sh = shared();
         refresh_settings(&mut sh);
     }
+    load_ahead();
 
     let mut c: ae::Command = 0;
     if (cmd.GetUniqueCommand)(&mut c) == 0 {
@@ -585,4 +798,39 @@ unsafe fn init(basic: *const ae::SPBasicSuite, id: i32) -> Result<(), String> {
     let h = SetWindowsHookExW(WH_KEYBOARD, Some(keyboard_hook), None, GetCurrentThreadId()).map_err(|e| format!("gancho de teclado: {e}"))?;
     HOOK.store(h.0 as isize, Ordering::Relaxed);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stamp_changes_only_with_plugins() {
+        let dir = std::env::temp_dir().join(format!("aeconsole-stamp-{}", std::process::id()));
+        let app = dir.join("Support Files");
+        std::fs::create_dir_all(app.join(r"Plug-ins\Vendor")).unwrap();
+        std::fs::create_dir_all(dir.join("Common")).unwrap();
+        std::fs::write(app.join(r"Plug-ins\Vendor\a.aex"), "1").unwrap();
+        let now = || stamp(&app, Some(&dir.join("Common")));
+        let first = now();
+        assert_eq!(first, now());
+        std::fs::write(app.join(r"Plug-ins\Vendor\manual.pdf"), "x").unwrap();
+        assert_eq!(first, now(), "lo que no es un plugin no cuenta");
+        std::fs::write(app.join(r"Plug-ins\Vendor\a.aex"), "22").unwrap();
+        let updated = now();
+        assert_ne!(first, updated, "un plugin actualizado");
+        std::fs::write(dir.join(r"Common\b.AEX"), "1").unwrap();
+        let added = now();
+        assert_ne!(updated, added, "un plugin nuevo en la carpeta compartida");
+        std::fs::remove_file(dir.join(r"Common\b.AEX")).unwrap();
+        assert_eq!(updated, now(), "y al quitarlo");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn effect_cache_survives_a_round_trip() {
+        let c = EffectCache { plugins: u64::MAX, effects: vec![("Glow".into(), "ADBE Glo2".into(), "Stylize".into())] };
+        let back: EffectCache = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!((back.plugins, back.effects), (c.plugins, c.effects));
+    }
 }

@@ -145,7 +145,7 @@ fn user_prefs(appdata: &Path) -> (String, String) {
 
 fn resolve_theme(id: &str) -> Theme {
     if id == theme::AETINT_ID {
-        if let Some(t) = theme::from_aetint(theme::ae_is_light()) {
+        if let Some(t) = theme::aetint() {
             return t;
         }
     }
