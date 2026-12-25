@@ -658,6 +658,8 @@ impl Ui {
         self.in_menu = false;
         if VISIBLE.load(Ordering::Relaxed) {
             self.win.focus();
+            // con el menú abierto no se dibuja nada
+            self.invalidate();
         }
         r
     }

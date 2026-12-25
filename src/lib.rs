@@ -201,7 +201,11 @@ pub fn on_ae_key(vk: u16, m: Mods, up: bool, repeat: bool) -> bool {
         return false;
     }
     let p = pack(settings::Hotkey::new(m, vk));
-    let Some(a) = BINDINGS.lock().ok().and_then(|b| b.iter().find(|(k, _)| *k == p).map(|(_, a)| a.clone())) else { return false };
+    let Some(a) = BINDINGS.lock().ok().and_then(|b| b.iter().find(|(k, _)| *k == p).map(|(_, a)| a.clone())) else {
+        // de una pulsación anterior que se soltó con la consola abierta: esta vez AE sí la ve entera
+        let _ = SWALLOW_UP.compare_exchange(vk as u32, 0, Ordering::Relaxed, Ordering::Relaxed);
+        return false;
+    };
     if !repeat {
         match a {
             Bind::Open => {

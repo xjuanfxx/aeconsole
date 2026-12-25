@@ -10,6 +10,8 @@ crate-type = ["cdylib"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
 windows-numerics = "0.3"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
@@ -37,6 +39,19 @@ windows = { version = "0.62", features = [
   "Win32_UI_HiDpi",
   "Win32_UI_Shell",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-foundation = "0.3"
+objc2-app-kit = { version = "0.3", features = ["objc2-uniform-type-identifiers"] }
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-text = "0.3"
+objc2-image-io = "0.3"
+objc2-quartz-core = "0.3"
+objc2-uniform-type-identifiers = "0.3"
 
 [build-dependencies]
 winresource = "0.1"

@@ -163,6 +163,12 @@ struct AeTintConfig {
     light: Option<AeTintPalette>,
 }
 
+#[cfg(target_os = "macos")]
+pub fn aetint_config_path() -> Option<std::path::PathBuf> {
+    std::env::home_dir().map(|h| h.join("Library/Application Support/AeTint/config.json"))
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn aetint_config_path() -> Option<std::path::PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|b| std::path::PathBuf::from(b).join("AeTint").join("config.json"))
 }
@@ -230,6 +236,14 @@ fn ae_is_light() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "macos")]
+fn ae_prefs_path() -> Option<std::path::PathBuf> {
+    let ver = crate::plat::app_version()?;
+    let prefs = std::env::home_dir()?.join("Library/Preferences/Adobe/After Effects").join(&ver);
+    Some(prefs.join(format!("Adobe After Effects {ver} Prefs-indep-general.txt")))
+}
+
+#[cfg(windows)]
 fn ae_prefs_path() -> Option<std::path::PathBuf> {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
