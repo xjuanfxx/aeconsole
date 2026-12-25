@@ -15,9 +15,11 @@ and menu commands to the selected layers.
 
 The interface is native on both systems (Direct2D on Windows; CoreGraphics and
 AppKit on macOS 11 or later, Intel and Apple Silicon). The Windows version is
-tested with After Effects 2024–2027. **The macOS version is new**: it is tested
-automatically on real Macs, but with a program that stands in for After Effects.
-If you try it, please [open an issue](../../issues) with how it went.
+tested with After Effects 2024–2027. **The macOS version is experimental**: it is
+tested automatically on real Macs, but with a program that stands in for After
+Effects, and we don't know yet if After Effects 25.2 and later accepts its
+signature. If you try it, please [open an issue](../../issues) with your After
+Effects version and how it went.
 
 ## Install
 
@@ -29,9 +31,15 @@ it finds and can move FXConsole aside (and restore it when uninstalling).
 
 ### macOS
 
-Download `AeConsole.pkg` from [Releases](../../releases), quit After Effects and
-open it. It installs the plugin into every After Effects version in the
-Applications folder.
+[Releases](../../releases) has two files for macOS, with the same plugin inside.
+**You only need one, and for most people it's the first:**
+
+| File | What it is |
+| --- | --- |
+| `AeConsole.pkg` | The installer. It puts the plugin into every After Effects version in the Applications folder |
+| `AeConsole-macOS.zip` | The plugin on its own, to copy it by hand: if the installer doesn't work, or to install it in just one version. Follow the `Read me.txt` inside |
+
+Download `AeConsole.pkg`, quit After Effects and open it.
 
 - The installer is not notarized by Apple, so macOS blocks it the first time.
   Close the warning, go to System Settings > Privacy & Security, scroll down to
@@ -41,10 +49,7 @@ Applications folder.
   Keyboard > Keyboard Shortcuts > Input Sources, or pick another shortcut in
   Window > AeConsole Settings.
 - To uninstall, open `Uninstall AeConsole.command` in
-  `/Library/Application Support/AeConsole`.
-
-`AeConsole-macOS.zip` has the plugin on its own, with instructions to copy it by
-hand.
+  `/Library/Application Support/AeConsole` (it is also in the zip).
 
 ## Shortcuts
 
@@ -111,8 +116,10 @@ macOS). Without them, effects show a lettered badge.
 
 Releases are built by GitHub Actions (`.github/workflows/release.yml`):
 
-1. Bump `version` in both `Cargo.toml` and `setup/Cargo.toml`, and commit.
-2. Tag and push: `git tag v0.2.0` then `git push origin main v0.2.0`.
+1. Bump `version` in `Cargo.toml`, `setup/Cargo.toml` and `macos/host/Cargo.toml`,
+   build so that their `Cargo.lock` files follow, and commit.
+2. Tag and push, with the new version: `git tag vX.Y.Z` then
+   `git push origin main vX.Y.Z`.
 
 The workflow builds both versions, installs and tests the macOS one on an Intel
 and an Apple Silicon Mac, and publishes the release with `AeConsole-Setup.exe`,
