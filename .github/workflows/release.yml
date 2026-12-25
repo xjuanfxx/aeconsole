@@ -75,10 +75,10 @@ jobs:
           path: dist/AeConsole-Setup.exe
           if-no-files-found: error
 
-  # Built on Intel for both processors: GitHub often has a long queue for arm64 Macs,
-  # and only the arm64 test needs one.
+  # Built for both processors on Apple Silicon, three times faster than on Intel. If the job
+  # ends as "not acquired by Runner", GitHub was out of Macs: re-run it.
   macos:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 

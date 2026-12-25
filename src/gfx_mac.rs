@@ -182,7 +182,7 @@ fn symbol_name(c: char) -> &'static str {
         '\u{E81E}' => "square.stack.3d.up",
         '\u{E8AC}' => "tag",
         '\u{E894}' => "xmark.circle",
-        '\u{E8F1}' => "square.stack",
+        '\u{E8F1}' => "books.vertical",
         '\u{E711}' | '\u{E8BB}' => "xmark",
         '\u{E73E}' => "checkmark",
         '\u{E72A}' => "arrow.right",
@@ -276,6 +276,8 @@ impl Canvas {
         CGContext::scale_ctm(c, scale as CGFloat, -scale as CGFloat);
         CGContext::set_text_matrix(c, CGAffineTransform { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: 0.0, ty: 0.0 });
         CGContext::set_interpolation_quality(c, CGInterpolationQuality::High);
+        // macOS engorda la letra por defecto; así queda con el grosor de la fuente, como en Windows
+        CGContext::set_should_smooth_fonts(c, false);
         Some(Canvas { ctx, size, scale })
     }
 
@@ -368,10 +370,16 @@ impl<'a> Painter<'a> {
         CGContext::fill_ellipse_in_rect(self.ctx(), rect(x - r, y - r, x + r, y + r).cg());
     }
 
+    /// Al píxel más cercano, para que se vea nítido en pantallas que no son Retina.
+    fn snap(&self, v: CGFloat) -> CGFloat {
+        let s = self.rt.scale as CGFloat;
+        (v * s).round() / s
+    }
+
     /// Dibuja la línea desde `x`, centrada en la altura entre `y` e `y + h`.
     fn put(&self, l: &CTLine, f: &Font, x: f32, y: f32, h: f32) {
         let Font::Text { ascent, descent, .. } = f else { return };
-        let base = y as CGFloat + (h as CGFloat - ascent - descent) / 2.0 + ascent;
+        let base = self.snap(y as CGFloat + (h as CGFloat - ascent - descent) / 2.0 + ascent);
         CGContext::set_text_position(self.ctx(), x as CGFloat, base);
         unsafe { l.draw(&self.rt.ctx) }
     }
@@ -387,8 +395,8 @@ impl<'a> Painter<'a> {
             let Some(img) = s.chars().next().and_then(|ch| self.g.icon(ch, *size)) else { return };
             let sz = img.size();
             let (iw, ih) = (sz.width as f32, sz.height as f32);
-            let x = at(iw);
-            let y = (r.top + r.bottom - ih) / 2.0;
+            let x = self.snap(at(iw) as CGFloat) as f32;
+            let y = self.snap(((r.top + r.bottom - ih) / 2.0) as CGFloat) as f32;
             self.tinted(&img, rect(x, y, x + iw, y + ih), c, a);
             return;
         }

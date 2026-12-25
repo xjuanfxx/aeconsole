@@ -580,6 +580,16 @@ mod host {
         key(ESC.0, ESC.1, NONE);
         closed(1500);
 
+        say("— clic en un efecto");
+        space(ctrl);
+        opened(1500);
+        type_text("fractal");
+        scripts();
+        mouse(NSEventType::LeftMouseDown, 120.0, 38.0 + 1.0 + 4.0 + 22.0 + 12.0);
+        mouse(NSEventType::LeftMouseUp, 120.0, 38.0 + 1.0 + 4.0 + 22.0 + 12.0);
+        check("se cierra", closed(1500));
+        check("se aplica", until(1500, |_| SCRIPTS.lock().unwrap().iter().any(|s| s.contains("ADBE Fractal Noise") && s.contains("addProperty"))));
+
         say("— frame al portapapeles y a PNG");
         space(ctrl);
         opened(1500);
