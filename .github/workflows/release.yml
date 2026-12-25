@@ -75,8 +75,10 @@ jobs:
           path: dist/AeConsole-Setup.exe
           if-no-files-found: error
 
+  # Built on Intel for both processors: GitHub often has a long queue for arm64 Macs,
+  # and only the arm64 test needs one.
   macos:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
