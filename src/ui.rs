@@ -1632,6 +1632,9 @@ pub fn demo(line: &str) {
     let query = parts.next().unwrap_or("").to_string();
     std::panic::set_hook(Box::new(|i| crate::log(&format!("demo: {i}"))));
     let _ = std::panic::catch_unwind(|| render_demo(&out, &theme_id, &view, &query));
+    // Direct2D falla si se libera cuando el proceso ya se está cerrando
+    UI.with(|u| u.borrow_mut().take());
+    GFX.with(|g| g.borrow_mut().take());
 }
 
 fn demo_data(theme_id: &str) {

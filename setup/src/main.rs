@@ -886,6 +886,8 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        // Direct2D falla si se libera cuando el proceso ya se está cerrando
+        APP.with(|a| a.borrow_mut().take());
         let _ = fs::remove_dir_all(settings::dir());
     }
 }

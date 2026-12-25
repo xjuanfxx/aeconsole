@@ -488,9 +488,16 @@ pub fn unhook_keys() {
     }
 }
 
+/// Hay un menú de AE desplegado. Windows no deja cambiar el foco mientras tanto: la consola se vería,
+/// pero las teclas seguirían yendo a AE.
+fn in_menu() -> bool {
+    let mut i = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut i) }.is_ok() && i.flags.0 & (GUI_INMENUMODE.0 | GUI_POPUPMENUMODE.0) != 0
+}
+
 unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (up, repeat) = ((lp.0 >> 31) & 1 == 1, (lp.0 >> 30) & 1 == 1);
-    if code == 0 && crate::on_ae_key(wp.0 as u16, mods(), up, repeat) {
+    if code == 0 && (up || !in_menu()) && crate::on_ae_key(wp.0 as u16, mods(), up, repeat) {
         return LRESULT(1);
     }
     CallNextHookEx(None, code, wp, lp)
