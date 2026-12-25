@@ -1,6 +1,7 @@
 [package]
 name = "aeconsole"
 version = "0.2.1"
+license = "GPL-3.0-only"
 edition = "2021"
 description = "AeConsole: buscador rápido de efectos, presets y comandos para After Effects"
 

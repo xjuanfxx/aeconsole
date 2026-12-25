@@ -6,7 +6,8 @@
   <a href="../../releases/latest/download/AeConsole-Setup.exe"><b>Download for Windows</b></a> ·
   <a href="../../releases/latest/download/AeConsole.pkg"><b>Download for macOS</b></a> (experimental) ·
   <a href="../../releases">All releases</a> ·
-  <a href="#building">Build it</a>
+  <a href="#building">Build it</a> ·
+  <a href="#license">License</a>
 </p>
 
 AeConsole is a search bar for After Effects. Press **Ctrl + Space**, type a few
@@ -183,11 +184,20 @@ come from the plugin and the setup themselves, with demo data: see
 `tools/make_art.py`. To see the setup without installing anything, build it with
 `SETUP_PREVIEW=1`.
 
+## License
+
+AeConsole is free software under the [GNU General Public License v3.0](LICENSE). You
+can use, study, change and share it; if you distribute a changed version, share its
+source under the same license. It comes with no warranty.
+
+The parts made by others keep their own licenses, listed below. The vendor logos inside
+the installers are not covered by the GPL.
+
 ## Credits
 
 AeConsole is made by [xjuanfxx](https://github.com/xjuanfxx), who also makes
-[AeTint](https://github.com/xjuanfxx/AeTint), where its purple comes from. The idea of a search console for After Effects comes from
-[FXConsole](https://www.videocopilot.net/blog/2018/05/fx-console-updated-to-v1-0-3), by Video
+[AeTint](https://github.com/xjuanfxx/AeTint), where its purple comes from. The idea of a search console for After Effects comes
+from [FXConsole](https://www.videocopilot.net/blog/2018/05/fx-console-updated-to-v1-0-3), by Video
 Copilot. AeConsole is a separate, independent project.
 
 ### Fonts
