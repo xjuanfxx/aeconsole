@@ -201,7 +201,19 @@ jobs:
           path: dist
       - name: Publish release
         run: |
+          # Download table on top; --generate-notes adds the list of changes below it
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          cat > notes.md <<EOF
+          ## Download
+
+          | Your computer | Download |
+          | --- | --- |
+          | **Windows** | [**AeConsole-Setup.exe**]($url/AeConsole-Setup.exe) |
+          | **Mac**, Intel or Apple Silicon (experimental) | [**AeConsole.pkg**]($url/AeConsole.pkg) |
+          | **Mac**, to copy the plugin by hand | [AeConsole-macOS.zip]($url/AeConsole-macOS.zip) |
+          EOF
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "AeConsole ${GITHUB_REF_NAME#v}" \
+            --notes-file notes.md \
             --generate-notes
