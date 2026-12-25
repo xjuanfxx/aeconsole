@@ -20,7 +20,8 @@ lipo -create "$target/$arm/release/libaeconsole.dylib" "$target/$intel/release/l
 install_name_tool -id "@loader_path/AeConsole" "$plugin/Contents/MacOS/AeConsole"
 
 # la "tarjeta" que lee After Effects (la escribe build.rs)
-rsrc=$(ls -t "$target/$arm"/release/build/aeconsole-*/out/AeConsole.rsrc | head -1)
+# (cada versión de Cargo la deja en una carpeta distinta; la más nueva es la buena)
+rsrc=$(find "$target/$arm/release" -name AeConsole.rsrc -exec ls -t {} + | head -1)
 cp "$rsrc" "$plugin/Contents/Resources/AeConsole.rsrc"
 
 if [ -d vendors ]; then
