@@ -183,13 +183,47 @@ come from the plugin and the setup themselves, with demo data: see
 `tools/make_art.py`. To see the setup without installing anything, build it with
 `SETUP_PREVIEW=1`.
 
-## Author
+## Credits
 
-AeConsole is made by [xjuanfxx](https://github.com/xjuanfxx). It is not affiliated
-with Adobe or Video Copilot, and the names and logos of other products belong to
-their owners.
+AeConsole is made by [xjuanfxx](https://github.com/xjuanfxx), who also makes
+[AeTint](https://github.com/xjuanfxx/AeTint), where its purple comes from. The idea of a search console for After Effects comes from
+[FXConsole](https://www.videocopilot.net/blog/2018/05/fx-console-updated-to-v1-0-3), by Video
+Copilot. AeConsole is a separate, independent project.
 
-## Fonts
+### Fonts
 
-Inter, Archivo and JetBrains Mono, under the SIL Open Font License (see
-`fonts\*-OFL.txt`).
+| Font | By | License |
+| --- | --- | --- |
+| [Inter](https://github.com/rsms/inter) | The Inter Project Authors | [SIL OFL 1.1](fonts/Inter-OFL.txt) |
+| [Archivo](https://github.com/Omnibus-Type/Archivo) | The Archivo Project Authors | [SIL OFL 1.1](fonts/Archivo-OFL.txt) |
+| [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) | The JetBrains Mono Project Authors | [SIL OFL 1.1](fonts/JetBrainsMono-OFL.txt) |
+
+### Theme palettes
+
+| Palette | By | License |
+| --- | --- | --- |
+| [Catppuccin](https://github.com/catppuccin/catppuccin) | Catppuccin | MIT |
+| [Tokyo Night](https://github.com/enkia/tokyo-night-vscode-theme) | Enkia | MIT |
+| [Rosé Pine](https://github.com/rose-pine/rose-pine-theme) | Rosé Pine | MIT |
+| [Nord](https://github.com/nordtheme/nord) | Sven Greb | MIT |
+| [Dracula](https://github.com/dracula/dracula-theme) | Dracula Theme | MIT |
+| [Gruvbox](https://github.com/morhetz/gruvbox) | Pavel Pertsev | MIT/X11 |
+| [One Dark](https://github.com/atom/one-dark-syntax) | GitHub (Atom) | MIT |
+
+### Libraries
+
+| Library | Used for | License |
+| --- | --- | --- |
+| [serde and serde_json](https://github.com/serde-rs) (with itoa, memchr and zmij) | Settings | MIT or Apache-2.0 (memchr: MIT or Unlicense; zmij: MIT) |
+| [windows-rs](https://github.com/microsoft/windows-rs) | The Windows interface | MIT or Apache-2.0 |
+| [objc2](https://github.com/madsmtm/objc2) (with bitflags and libc) | The macOS interface | MIT; some parts also Zlib or Apache-2.0 |
+| [winresource](https://github.com/BenjaminRi/winresource) | The icon and version of the Windows files (only when building) | MIT |
+
+Full license texts and copyright notices: [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).
+
+### Trademarks
+
+Adobe and After Effects are trademarks of Adobe. The names and logos of plugin vendors
+belong to their owners; the console only shows them to tell who makes each effect, and
+no license to them is given here. AeConsole is not affiliated with or endorsed by Adobe,
+Video Copilot or any of those vendors.
