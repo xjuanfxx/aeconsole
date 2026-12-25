@@ -1,11 +1,18 @@
-# Builds the plugin and the setup on Windows.
-# - Push a tag like v0.2.0: publishes a GitHub release with AeConsole-Setup.exe.
-# - Run it by hand (Actions → Release → Run workflow): only builds, and leaves
-#   the setup as a workflow artifact to try before tagging.
+# Builds AeConsole for Windows and macOS (one plugin for Intel and Apple Silicon).
+# - Push a tag like v0.2.0: publishes a GitHub release with both installers.
+# - Run it by hand (Actions → Release → Run workflow): only builds and tests, and leaves
+#   the installers as workflow artifacts to try before tagging.
 #
 # The vendor logos are not in the repository: they live in the private draft
 # release "logos" (vendors.zip), which only people with push access and this
 # workflow can see. Update them with:  gh release upload logos vendors.zip --clobber
+#
+# macOS signing is optional. Without these secrets the plugin gets an ad-hoc signature
+# and the installer is unsigned:
+#   MACOS_CERTIFICATES           base64 of a .p12 with "Developer ID Application" and
+#                                "Developer ID Installer"
+#   MACOS_CERTIFICATES_PASSWORD  its password
+#   NOTARY_APPLE_ID, NOTARY_TEAM_ID, NOTARY_PASSWORD  (app-specific password) to notarize
 name: Release
 
 on:
@@ -16,11 +23,12 @@ on:
 permissions:
   contents: write
 
+env:
+  GH_TOKEN: ${{ github.token }}
+
 jobs:
-  build:
+  windows:
     runs-on: windows-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
 
@@ -33,7 +41,6 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$v1") {
             throw "Tag $env:GITHUB_REF_NAME doesn't match the version in Cargo.toml (v$v1)"
           }
-          "VERSION=$v1" >> $env:GITHUB_ENV
 
       - name: Get vendor logos
         shell: pwsh
@@ -62,18 +69,137 @@ jobs:
           cargo build --release --locked --manifest-path setup/Cargo.toml
           Copy-Item setup/target/release/AeConsole-Setup.exe dist/
 
-      - name: Upload artifact
-        if: github.ref_type != 'tag'
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: AeConsole-Setup-${{ env.VERSION }}
+          name: AeConsole-Windows
           path: dist/AeConsole-Setup.exe
+          if-no-files-found: error
 
-      - name: Publish release
-        if: github.ref_type == 'tag'
-        shell: pwsh
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get vendor logos
         run: |
-          gh release create $env:GITHUB_REF_NAME dist/AeConsole-Setup.exe `
-            --repo $env:GITHUB_REPOSITORY `
-            --title "AeConsole $env:VERSION" `
+          gh release download logos --repo "$GITHUB_REPOSITORY" --pattern vendors.zip --dir "$RUNNER_TEMP"
+          unzip -q "$RUNNER_TEMP/vendors.zip" -d vendors
+          echo "Logos: $(find vendors -type f | wc -l)"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-macos-${{ hashFiles('Cargo.lock', 'macos/host/Cargo.lock') }}
+
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Unit tests
+        run: cargo test --locked
+
+      - name: Import signing certificates
+        env:
+          P12: ${{ secrets.MACOS_CERTIFICATES }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATES_PASSWORD }}
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: |
+          if [ -z "$P12" ]; then echo "No certificates: ad-hoc signature"; exit 0; fi
+          keychain="$RUNNER_TEMP/sign.keychain-db"
+          pass=$(uuidgen)
+          security create-keychain -p "$pass" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$pass" "$keychain"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/certs.p12"
+          security import "$RUNNER_TEMP/certs.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productbuild
+          rm "$RUNNER_TEMP/certs.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          name() { security find-identity -v "$keychain" | sed -n "s/.*\"\($1: .*\)\"/\1/p" | head -1; }
+          echo "SIGN_APP=$(name 'Developer ID Application')" >> "$GITHUB_ENV"
+          echo "SIGN_PKG=$(name 'Developer ID Installer')" >> "$GITHUB_ENV"
+          if [ -n "$NOTARY_APPLE_ID" ]; then
+            xcrun notarytool store-credentials aeconsole --keychain "$keychain" --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_PASSWORD"
+            echo "NOTARY_PROFILE=aeconsole" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build plugin
+        run: bash macos/bundle.sh
+
+      - name: Check the plugin
+        run: |
+          plugin=dist/AeConsole.plugin
+          [ "$(lipo -archs $plugin/Contents/MacOS/AeConsole | tr ' ' '\n' | sort | xargs)" = "arm64 x86_64" ]
+          nm -gU $plugin/Contents/MacOS/AeConsole | grep _EntryPointFunc
+          xcrun DeRez -useDF $plugin/Contents/Resources/AeConsole.rsrc | tee /dev/stderr | grep -q "data 'PiPL' (16000)"
+          otool -L $plugin/Contents/MacOS/AeConsole
+          find $plugin -type f | sort
+
+      - name: Build installer
+        run: bash macos/pkg.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AeConsole-macOS
+          path: |
+            dist/AeConsole.pkg
+            dist/AeConsole-macOS.zip
+          if-no-files-found: error
+
+      - name: Build the test host
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release --locked --manifest-path macos/host/Cargo.toml --target-dir target/host --target aarch64-apple-darwin --target x86_64-apple-darwin
+          lipo -create target/host/*-apple-darwin/release/aeconsole-host -output "$RUNNER_TEMP/aeconsole-host"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-host
+          path: ${{ runner.temp }}/aeconsole-host
+          retention-days: 3
+
+  # Installs the .pkg on both kinds of Mac and drives the console inside a program that
+  # stands in for After Effects (macos/host).
+  macos-test:
+    needs: macos
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, arch: arm64 }
+          - { os: macos-15-intel, arch: x86_64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/in
+      - name: Install and test
+        run: bash macos/test.sh "$RUNNER_TEMP/in" shots ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots-${{ matrix.arch }}
+          path: shots
+          retention-days: 14
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [windows, macos, macos-test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: AeConsole-*
+          merge-multiple: true
+          path: dist
+      - name: Publish release
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "AeConsole ${GITHUB_REF_NAME#v}" \
             --generate-notes

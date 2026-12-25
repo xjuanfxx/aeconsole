@@ -1,0 +1,20 @@
+#!/bin/bash
+# Copia el plugin a cada After Effects de Aplicaciones. Lo ejecuta el instalador como administrador.
+root="${3%/}"
+src="$root/Library/Application Support/AeConsole/AeConsole.plugin"
+count=0
+for plugins in "$root/Applications/Adobe After Effects"*/Plug-ins; do
+  [ -d "$plugins" ] || continue
+  dst="$plugins/AeConsole.plugin"
+  new="$plugins/.AeConsole.new"
+  # primero la copia completa y luego el cambio: con AE abierto no se pisa el archivo que está usando
+  rm -rf "$new"
+  if ditto "$src" "$new" && rm -rf "$dst" && mv "$new" "$dst"; then
+    echo "AeConsole: instalado en $plugins"
+    count=$((count + 1))
+  else
+    echo "AeConsole: no se pudo instalar en $plugins"
+    rm -rf "$new"
+  fi
+done
+[ "$count" -gt 0 ]

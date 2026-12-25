@@ -1,0 +1,15 @@
+AeConsole for After Effects (macOS 11 or later, Intel and Apple Silicon)
+
+1. Quit After Effects.
+2. Copy AeConsole.plugin to
+   /Applications/Adobe After Effects <version>/Plug-ins
+3. The plugin is not notarized by Apple. macOS blocks plugins that come from
+   a downloaded zip until you allow them. Open Terminal and run, with your
+   version of After Effects:
+
+   sudo xattr -dr com.apple.quarantine "/Applications/Adobe After Effects 2026/Plug-ins/AeConsole.plugin"
+
+4. Open After Effects and press Control + Space, or choose Window > AeConsole.
+
+The installer (AeConsole.pkg) does steps 2 and 3 for you.
+To uninstall, open "Uninstall AeConsole.command".

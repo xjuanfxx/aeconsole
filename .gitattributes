@@ -1,0 +1,4 @@
+# los usa macOS: con saltos de línea de Windows no funcionan
+*.sh        text eol=lf
+*.command   text eol=lf
+macos/pkg/** text eol=lf

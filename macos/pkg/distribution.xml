@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>AeConsole</title>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <background file="icon.png" mime-type="image/png" alignment="bottomleft" scaling="none"/>
+    <background-darkAqua file="icon.png" mime-type="image/png" alignment="bottomleft" scaling="none"/>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+    <domains enable_localSystem="true" enable_anywhere="false" enable_currentUserHome="false"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="11.0"/>
+        </allowed-os-versions>
+    </volume-check>
+    <installation-check script="hasAfterEffects()"/>
+    <script><![CDATA[
+function hasAfterEffects() {
+    var base = '/Applications/Adobe After Effects ', names = ['(Beta)'];
+    for (var y = 2020; y <= 2045; y++) names.push(String(y));
+    for (var i = 0; i < names.length; i++) {
+        if (system.files.fileExistsAtPath(base + names[i] + '/Plug-ins')) return true;
+    }
+    my.result.type = 'Fatal';
+    my.result.title = 'After Effects was not found';
+    my.result.message = 'AeConsole looks for After Effects in the Applications folder. Install After Effects first, or download AeConsole-macOS.zip to copy the plugin yourself.';
+    return false;
+}
+    ]]></script>
+    <choices-outline>
+        <line choice="aeconsole"/>
+    </choices-outline>
+    <choice id="aeconsole" title="AeConsole">
+        <pkg-ref id="com.xjuanfx.aeconsole"/>
+    </choice>
+    <pkg-ref id="com.xjuanfx.aeconsole" version="@VERSION@" onConclusion="none">component.pkg</pkg-ref>
+</installer-gui-script>
