@@ -189,31 +189,53 @@ jobs:
           path: shots
           retention-days: 14
 
+  # Windows does not wait for the Macs, which can be hours in GitHub's queue: the release
+  # comes out with the setup, and release-macos adds the rest once it is built and tested.
   release:
     if: github.ref_type == 'tag'
-    needs: [windows, macos, macos-test]
+    needs: windows
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: AeConsole-*
-          merge-multiple: true
+          name: AeConsole-Windows
           path: dist
       - name: Publish release
         run: |
-          # Download table on top; --generate-notes adds the list of changes below it
-          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          # Download table on top; --generate-notes adds the list of changes below it.
+          # release-macos looks for the "<!-- mac -->" line: keep it when editing the notes.
+          url="https://github.com/$GITHUB_REPOSITORY/releases"
           cat > notes.md <<EOF
           ## Download
 
           | Your computer | Download |
           | --- | --- |
-          | **Windows** | [**AeConsole-Setup.exe**]($url/AeConsole-Setup.exe) |
-          | **Mac**, Intel or Apple Silicon (experimental) | [**AeConsole.pkg**]($url/AeConsole.pkg) |
-          | **Mac**, to copy the plugin by hand | [AeConsole-macOS.zip]($url/AeConsole-macOS.zip) |
+          | **Windows** | [**AeConsole-Setup.exe**]($url/download/$GITHUB_REF_NAME/AeConsole-Setup.exe) |
+          | **Mac** (experimental) | Coming soon to this page. Meanwhile, use an [earlier version]($url) <!-- mac --> |
           EOF
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "AeConsole ${GITHUB_REF_NAME#v}" \
             --notes-file notes.md \
             --generate-notes
+
+  release-macos:
+    if: github.ref_type == 'tag'
+    needs: [release, macos-test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: AeConsole-macOS
+          path: dist
+      - name: Add the macOS version to the release
+        run: |
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          cat > rows.md <<EOF
+          | **Mac**, Intel or Apple Silicon (experimental) | [**AeConsole.pkg**]($url/AeConsole.pkg) |
+          | **Mac**, to copy the plugin by hand | [AeConsole-macOS.zip]($url/AeConsole-macOS.zip) |
+          EOF
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json body --jq .body > old.md
+          sed -e '/<!-- mac -->/{r rows.md' -e 'd}' old.md > notes.md
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file notes.md

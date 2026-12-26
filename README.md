@@ -163,9 +163,10 @@ Releases are built by GitHub Actions (`.github/workflows/release.yml`):
 2. Tag and push, with the new version: `git tag vX.Y.Z` then
    `git push origin main vX.Y.Z`.
 
-The workflow builds both versions, installs and tests the macOS one on an Intel
-and an Apple Silicon Mac, and publishes the release with `AeConsole-Setup.exe`,
-`AeConsole.pkg` and `AeConsole-macOS.zip`. Running it by hand from the Actions
+The workflow publishes the release with `AeConsole-Setup.exe` as soon as Windows is
+built. It installs and tests the macOS version on an Intel and an Apple Silicon Mac,
+and then adds `AeConsole.pkg` and `AeConsole-macOS.zip` to the same release, which can
+take a while when GitHub is short of Macs. Running it by hand from the Actions
 tab only builds and tests, and leaves the installers as artifacts to try first.
 
 With an Apple Developer account, the workflow can also sign and notarize the
