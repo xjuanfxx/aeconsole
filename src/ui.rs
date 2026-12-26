@@ -1685,7 +1685,7 @@ fn render_demo(out: &str, theme_id: &str, view: &str, query: &str) {
         return;
     }
     if let Some(tab) = view.strip_prefix("settings") {
-        settings_ui::demo(out, tab.trim_start_matches(':'));
+        settings_ui::demo(out, tab.trim_start_matches(':'), query.parse().unwrap_or(0.0));
         return;
     }
     let mut ui = Ui::new(Win::default(), Win::default());

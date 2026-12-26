@@ -69,6 +69,8 @@ struct SUi {
     rec: Option<Rec>,
     scroll: f32,
     content_h: f32,
+    /// alto a la vista de la lista de la pestaña (0 si no tiene)
+    view_h: f32,
     note: Option<(String, bool)>,
     tab_anim: f32,
 }
@@ -155,9 +157,7 @@ pub fn click(x: f32, y: f32) {
 /// `d`: muescas de la rueda, positivo hacia arriba.
 pub fn wheel(d: f32) {
     with(|u| {
-        let view = H - (TITLE + 66.0) - 8.0;
-        let max = (u.content_h - view).max(0.0);
-        u.scroll = (u.scroll - d * LISTROW * 2.0).clamp(0.0, max);
+        u.wheel(d);
         u.invalidate();
     });
 }
@@ -242,6 +242,7 @@ impl SUi {
             rec: None,
             scroll: 0.0,
             content_h: 0.0,
+            view_h: 0.0,
             note: None,
             tab_anim: tab as f32,
         }
@@ -467,15 +468,41 @@ struct Ctx<'a> {
     t: Theme,
     mouse: (f32, f32),
     regions: Vec<(Rect, Act)>,
+    /// la lista con scroll que se está dibujando: fuera de ella no hay clics
+    list: Option<Rect>,
 }
 
 impl Ctx<'_> {
     fn hot(&self, r: &Rect) -> bool {
-        inside(r, self.mouse.0, self.mouse.1)
+        let (x, y) = self.mouse;
+        inside(r, x, y) && self.list.as_ref().is_none_or(|l| inside(l, x, y))
     }
 
     fn region(&mut self, r: Rect, a: Act) {
-        self.regions.push((r, a));
+        let r = match &self.list {
+            Some(l) => rect(r.left.max(l.left), r.top.max(l.top), r.right.min(l.right), r.bottom.min(l.bottom)),
+            None => r,
+        };
+        if r.top < r.bottom && r.left < r.right {
+            self.regions.push((r, a));
+        }
+    }
+
+    fn begin_list(&mut self, view: Rect) {
+        self.p.clip(view);
+        self.list = Some(view);
+    }
+
+    /// Cierra la lista y dibuja su barra si no cabe entera.
+    fn end_list(&mut self, view: Rect, content: f32, scroll: f32) {
+        self.p.unclip();
+        self.list = None;
+        let h = view.bottom - view.top;
+        if content > h + 0.5 {
+            let th = (h * h / content).max(24.0);
+            let y = view.top + (h - th) * scroll / (content - h);
+            self.p.fill(rect(W - 7.0, y, W - 4.0, y + th), 1.5, self.t.surface1, 1.0);
+        }
     }
 
     fn button(&mut self, r: Rect, label: &str, primary: bool, a: Act) {
@@ -559,11 +586,24 @@ impl Ctx<'_> {
 }
 
 impl SUi {
+    fn wheel(&mut self, d: f32) {
+        self.scroll = (self.scroll - d * LISTROW * 2.0).clamp(0.0, (self.content_h - self.view_h).max(0.0));
+    }
+
+    /// Lo que mide la lista de esta pestaña y lo que se ve de ella.
+    fn fit(&mut self, content: f32, view: &Rect) {
+        self.content_h = content;
+        self.view_h = view.bottom - view.top;
+        // si se quitaron filas, que no quede un hueco abajo
+        self.scroll = self.scroll.min((content - self.view_h).max(0.0));
+    }
+
     fn paint_into(&mut self, rt: &Canvas) {
         let g = self.g.clone();
         let f = &g.f;
         let t = self.theme.clone();
-        let mut c = Ctx { p: Painter::new(rt, &g), t: t.clone(), mouse: self.mouse, regions: vec![] };
+        let mut c = Ctx { p: Painter::new(rt, &g), t: t.clone(), mouse: self.mouse, regions: vec![], list: None };
+        (self.content_h, self.view_h) = (0.0, 0.0);
         c.p.clear(t.base);
 
         // ---- barra de título
@@ -679,7 +719,9 @@ impl SUi {
                 let gap = 10.0;
                 let cw = (right - x - gap * (cols as f32 - 1.0)) / cols as f32;
                 let ch = 58.0;
-                c.p.clip(rect(SIDE + 1.0, top - 4.0, W, H));
+                let view = rect(SIDE + 1.0, top - 2.0, W, H - 8.0);
+                self.fit(((themes.len() + cols - 1) / cols) as f32 * (ch + gap) - gap + 4.0, &view);
+                c.begin_list(view);
                 for (i, (id, name)) in themes.iter().enumerate() {
                     let th = resolve_theme(id, &st);
                     let cx = x + (i % cols) as f32 * (cw + gap);
@@ -702,8 +744,7 @@ impl SUi {
                     }
                     c.region(r, Act::Theme(id.clone()));
                 }
-                c.p.unclip();
-                self.content_h = ((themes.len() + cols - 1) / cols) as f32 * (ch + gap);
+                c.end_list(view, self.content_h, self.scroll);
             }
             2 => {
                 let items = shared().items.clone();
@@ -711,8 +752,9 @@ impl SUi {
                     c.p.text(concat!("No favorites yet. Select an item in the console and press ", ctrl!("F"), "."), &f.row, rect(x, top, right, top + 40.0), t.overlay, 1.0, Align::Left);
                 }
                 let view = rect(SIDE + 1.0, top - 2.0, W, H - 8.0);
-                c.p.clip(view);
                 let n = st.favorites.len();
+                self.fit(n as f32 * LISTROW + 4.0, &view);
+                c.begin_list(view);
                 for (i, k) in st.favorites.iter().enumerate() {
                     let y = top + i as f32 * LISTROW - self.scroll;
                     if y + LISTROW < view.top || y > view.bottom {
@@ -758,8 +800,7 @@ impl SUi {
                         c.region(br, act);
                     }
                 }
-                c.p.unclip();
-                self.content_h = n as f32 * LISTROW;
+                c.end_list(view, self.content_h, self.scroll);
             }
             3 | 4 => {
                 let items = shared().items.clone();
@@ -774,7 +815,8 @@ impl SUi {
                     c.p.text(msg, &f.row, rect(x, top, right, top + 40.0), t.overlay, 1.0, Align::Left);
                 }
                 let view = rect(SIDE + 1.0, top - 2.0, W, H - 8.0);
-                c.p.clip(view);
+                self.fit(rows.len() as f32 * LISTROW + 4.0, &view);
+                c.begin_list(view);
                 let chipw = if self.tab == 3 { 56.0 } else { 120.0 };
                 for (i, (k, name, act)) in rows.into_iter().enumerate() {
                     let y = top + i as f32 * LISTROW - self.scroll;
@@ -801,8 +843,7 @@ impl SUi {
                     }
                     c.region(dr, act);
                 }
-                c.p.unclip();
-                self.content_h = if self.tab == 3 { st.aliases.len() } else { st.shortcuts.len() } as f32 * LISTROW;
+                c.end_list(view, self.content_h, self.scroll);
             }
             _ => {
                 let mut y = top;
@@ -888,11 +929,44 @@ impl SUi {
     }
 }
 
-pub fn demo(out: &str, tab: &str) {
+/// `down`: cuánto bajar antes de la captura, en muescas de la rueda.
+pub fn demo(out: &str, tab: &str, down: f32) {
     let tab = TABS.iter().position(|(n, _)| n.to_lowercase().starts_with(&tab.to_lowercase())).unwrap_or(0);
     let st = shared().settings.clone();
     let theme = resolve_theme(&st.theme, &st);
     let mut u = SUi::new(Win::default(), 192.0, tab, st, theme);
     let g = u.g.clone();
     plat::save_png(|rt| u.paint_into(rt), &g, W, H, 192.0, out);
+    if down > 0.0 {
+        u.wheel(-down);
+        plat::save_png(|rt| u.paint_into(rt), &g, W, H, 192.0, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Con la rueda se llega al último tema, y los de arriba no tapan los controles.
+    #[test]
+    fn every_theme_can_be_reached() {
+        plat::init_thread();
+        let out = std::env::temp_dir().join(format!("aeconsole-themes-{}.png", std::process::id()));
+        let st = Arc::new(Settings::default());
+        let last = theme_list(&st).last().unwrap().0.clone();
+        let theme = resolve_theme(&st.theme, &st);
+        let mut u = SUi::new(Win::default(), 96.0, 1, st, theme);
+        let g = u.g.clone();
+        let paint = |u: &mut SUi| plat::save_png(|rt| u.paint_into(rt), &g, W, H, 96.0, out.to_str().unwrap());
+        paint(&mut u);
+        for _ in 0..20 {
+            u.wheel(-1.0);
+        }
+        paint(&mut u);
+        let height = u.regions.iter().find_map(|(r, a)| matches!(a, Act::Theme(id) if *id == last).then_some(r.bottom - r.top));
+        assert!(height.is_some_and(|h| h > 57.9), "{height:?}");
+        let list = H - 8.0 - u.view_h;
+        assert!(u.regions.iter().all(|(r, a)| !matches!(a, Act::Theme(_)) || r.top >= list - 0.1));
+        let _ = std::fs::remove_file(out);
+    }
 }
