@@ -72,7 +72,8 @@ of Ctrl.
 3. Choose the versions of After Effects you want, and press **Install**.
 
 If you have FXConsole, the setup can set it aside; uninstalling AeConsole brings
-it back. To update or uninstall, run the setup again.
+it back. To update, run the new setup. To uninstall, go to Windows Settings > Apps, or
+run the setup again; your settings and favorites stay.
 
 ### macOS
 
@@ -163,8 +164,8 @@ Releases are built by GitHub Actions (`.github/workflows/release.yml`):
 2. Tag and push, with the new version: `git tag vX.Y.Z` then
    `git push origin main vX.Y.Z`.
 
-The workflow publishes the release with `AeConsole-Setup.exe` as soon as Windows is
-built. It installs and tests the macOS version on an Intel and an Apple Silicon Mac,
+The workflow installs and uninstalls the Windows setup on a clean computer, scans it
+with Microsoft Defender, and publishes the release with `AeConsole-Setup.exe`. It installs and tests the macOS version on an Intel and an Apple Silicon Mac,
 and then adds `AeConsole.pkg` and `AeConsole-macOS.zip` to the same release, which can
 take a while when GitHub is short of Macs. Running it by hand from the Actions
 tab only builds and tests, and leaves the installers as artifacts to try first.

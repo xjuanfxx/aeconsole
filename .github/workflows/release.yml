@@ -69,6 +69,22 @@ jobs:
           cargo build --release --locked --manifest-path setup/Cargo.toml
           Copy-Item setup/target/release/AeConsole-Setup.exe dist/
 
+      - name: Test setup
+        shell: pwsh
+        run: ./setup/test.ps1 dist/AeConsole-Setup.exe
+
+      # A false positive is better found here than by whoever downloads it.
+      - name: Scan with Microsoft Defender
+        shell: pwsh
+        run: |
+          $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+          & $mp -SignatureUpdate | Select-Object -Last 2
+          $out = & $mp -Scan -ScanType 3 -File "$PWD\dist\AeConsole-Setup.exe" -DisableRemediation
+          $out
+          if ("$out" -match 'Threat  ') { throw "Microsoft Defender detects the setup" }
+          if ("$out" -notmatch 'found no threats') { "::warning::Microsoft Defender could not scan the setup" }
+          exit 0
+
       - uses: actions/upload-artifact@v4
         with:
           name: AeConsole-Windows

@@ -3,6 +3,7 @@
 #![windows_subsystem = "windows"]
 #![allow(dead_code)]
 
+mod apps;
 #[path = "../../src/gfx.rs"]
 mod gfx;
 mod mark;
@@ -221,6 +222,8 @@ enum Row {
     Ae(usize),
     Fx,
     Logos,
+    /// la entrada en las aplicaciones de Windows
+    Apps,
 }
 
 #[derive(Default)]
@@ -237,12 +240,17 @@ struct Plan {
     fx: Vec<PathBuf>,
     backup: PathBuf,
     vendors: PathBuf,
+    site: apps::Site,
+    /// el setup que se guarda para desinstalar desde Windows
+    setup: PathBuf,
 }
 
 type Step = Box<dyn FnOnce() -> Option<(Row, Result<(), String>)> + Send>;
 
 fn steps(plan: Plan) -> Vec<Step> {
     let mut steps: Vec<Step> = vec![];
+    let plugins: Vec<PathBuf> = plan.aes.iter().map(|(.., plug)| plug.join("AeConsole.aex")).collect();
+    let (site, setup) = (plan.site, plan.setup);
     match plan.action {
         Action::Install => {
             for (i, ver, plug) in plan.aes.clone() {
@@ -261,6 +269,11 @@ fn steps(plan: Plan) -> Vec<Step> {
                     Some((Row::Logos, r.map_err(|e| format!("Vendor logos: {e}"))))
                 }));
             }
+            // solo si quedó instalado en alguna versión
+            steps.push(Box::new(move || {
+                let n = plugins.iter().filter(|p| p.exists()).count();
+                (n > 0).then(|| (Row::Apps, site.register(&setup, VERSION, (n * AEX.len()) as u64).map_err(|e| format!("Windows apps list: {e}"))))
+            }));
         }
         Action::Uninstall => {
             for (i, ver, plug) in plan.aes {
@@ -274,6 +287,10 @@ fn steps(plan: Plan) -> Vec<Step> {
                     bk.exists().then(|| (Row::Fx, move_file(&bk, &plug2.join("VideoCopilot").join("FXConsole.aex")).map_err(|e| format!("FXConsole ({ver2}): {e}"))))
                 }));
             }
+            // si el plugin sigue en alguna versión, la entrada también: hace falta para reintentar
+            steps.push(Box::new(move || {
+                (!plugins.iter().any(|p| p.exists())).then(|| (Row::Apps, site.unregister().map_err(|e| format!("Windows apps list: {e}"))))
+            }));
         }
     }
     steps
@@ -344,6 +361,10 @@ struct App {
     hotkey: String,
     backup: PathBuf,
     vendors_dir: PathBuf,
+    site: apps::Site,
+    registered: bool,
+    /// abierto desde las aplicaciones de Windows: solo desinstala
+    only_uninstall: bool,
     prog: Arc<Mutex<Progress>>,
     /// cuántos resultados del trabajo ya se mostraron
     seen: usize,
@@ -407,6 +428,7 @@ impl App {
         unsafe {
             let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut motion as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         }
+        let site = apps::Site::machine(&known_folder(&FOLDERID_ProgramFiles).unwrap_or_else(|| PathBuf::from(r"C:\Program Files")));
         let g = Gfx::new();
         let rows = aes.len().max(1) as f32;
         let mut app = App {
@@ -427,6 +449,9 @@ impl App {
             hotkey: if REHEARSAL { "Ctrl+Space".into() } else { hotkey },
             backup: docs.join("FXConsole-backup"),
             vendors_dir: appdata.join("AeConsole").join("vendors"),
+            registered: !REHEARSAL && site.exists(),
+            site,
+            only_uninstall: false,
             prog: Default::default(),
             seen: 0,
             problem: String::new(),
@@ -463,7 +488,36 @@ impl App {
     // ---- datos
 
     fn installed(&self) -> bool {
-        self.aes.iter().any(|a| a.here())
+        self.registered || self.aes.iter().any(|a| a.here())
+    }
+
+    /// Abre directamente en la confirmación (Configuración > Aplicaciones > Desinstalar).
+    fn ask_uninstall(&mut self) {
+        if REHEARSAL {
+            self.aes.iter_mut().for_each(|a| a.state = State::Current);
+        }
+        if self.installed() {
+            self.screen = Screen::Confirm;
+            self.only_uninstall = true;
+        }
+    }
+
+    /// Lo que hay que hacer, o `None` si no hay nada o After Effects estorba.
+    fn plan(&self, action: Action, fx: Vec<PathBuf>) -> Option<Plan> {
+        let aes: Vec<_> = self
+            .aes
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| if action == Action::Install { a.chosen } else { a.here() })
+            .map(|(i, a)| (i, a.ver.clone(), a.plug.clone()))
+            .collect();
+        // puede quedar solo la entrada de Windows, si se quitó After Effects
+        let nothing = aes.is_empty() && !(action == Action::Uninstall && self.registered);
+        if nothing || !self.blocked(action).is_empty() {
+            return None;
+        }
+        let setup = std::env::current_exe().unwrap_or_default();
+        Some(Plan { action, aes, fx, backup: self.backup.clone(), vendors: self.vendors_dir.clone(), site: self.site.clone(), setup })
     }
 
     /// Las versiones abiertas que estorban para `action`.
@@ -535,24 +589,15 @@ impl App {
 
     fn start(&mut self, action: Action) {
         self.poll();
-        let aes: Vec<_> = self
-            .aes
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| if action == Action::Install { a.chosen } else { a.here() })
-            .map(|(i, a)| (i, a.ver.clone(), a.plug.clone()))
-            .collect();
-        if aes.is_empty() || !self.blocked(action).is_empty() {
-            return;
-        }
+        let fx = if self.disable_fx { self.fx.clone() } else { vec![] };
+        let Some(plan) = self.plan(action, fx) else { return };
         self.begin(action);
         let steps: Vec<Step> = if REHEARSAL {
-            let mut v: Vec<Step> = aes.into_iter().map(|(i, ..)| Box::new(move || Some((Row::Ae(i), Ok(())))) as Step).collect();
+            let mut v: Vec<Step> = plan.aes.into_iter().map(|(i, ..)| Box::new(move || Some((Row::Ae(i), Ok(())))) as Step).collect();
             v.push(Box::new(|| Some((Row::Fx, Ok(())))));
             v
         } else {
-            let fx = if self.disable_fx { self.fx.clone() } else { vec![] };
-            steps(Plan { action, aes, fx, backup: self.backup.clone(), vendors: self.vendors_dir.clone() })
+            steps(plan)
         };
         let prog = self.prog.clone();
         std::thread::spawn(move || run(steps, prog));
@@ -616,6 +661,7 @@ impl App {
                     }
                     Row::Fx => self.fx_result = Some(ok && self.fx_result != Some(false)),
                     Row::Logos => {}
+                    Row::Apps => self.registered = if ok { self.action == Action::Install } else { self.registered },
                 }
                 if let (Err(e), true) = (r, self.problem.is_empty()) {
                     self.problem = e;
@@ -681,6 +727,7 @@ impl App {
                 self.screen = Screen::Confirm;
                 self.focus = None;
             }
+            Act::Back if self.only_uninstall => self.act(Act::Close),
             Act::Back => {
                 self.screen = Screen::Home;
                 self.focus = None;
@@ -951,7 +998,10 @@ impl App {
         let top = h - 24.0 - 36.0;
         match self.screen {
             Screen::Home if self.aes.is_empty() => {
-                self.button(&p, right, top, "Close", true, true, Act::Close);
+                let l = self.button(&p, right, top, "Close", true, true, Act::Close);
+                if self.installed() {
+                    self.button(&p, l - 8.0, top, "Uninstall", false, true, Act::AskUninstall);
+                }
             }
             Screen::Home => {
                 let l = self.button(&p, right, top, self.verb(), true, ready, Act::Install);
@@ -961,7 +1011,7 @@ impl App {
             }
             Screen::Confirm => {
                 let l = self.button(&p, right, top, "Uninstall", true, !blocked, Act::Uninstall);
-                self.button(&p, l - 8.0, top, "Back", false, true, Act::Back);
+                self.button(&p, l - 8.0, top, if self.only_uninstall { "Cancel" } else { "Back" }, false, true, Act::Back);
             }
             Screen::Working => {}
             Screen::Done => {
@@ -1165,6 +1215,7 @@ fn render(out: &str, screen: &str, theme_id: Option<&String>) {
     }
     match screen {
         "confirm" => app.screen = Screen::Confirm,
+        "apps" => app.ask_uninstall(),
         "working" | "done" | "failed" => {
             app.begin(Action::Install);
             let mut p = app.prog.lock().unwrap();
@@ -1217,13 +1268,42 @@ fn save(app: &mut App, out: &str) {
     }
 }
 
+/// `--silent`: sin ventana. Devuelve 0 si salió bien, 1 si algo falló, 2 si no hay nada que hacer
+/// y 3 si hay que cerrar After Effects. No aparta FXConsole: eso se elige en la ventana.
+fn silent(action: Action) -> i32 {
+    let app = App::new(96.0);
+    if !app.blocked(action).is_empty() {
+        return 3;
+    }
+    let Some(plan) = app.plan(action, vec![]) else { return 2 };
+    if REHEARSAL {
+        return 0;
+    }
+    // todos los pasos, aunque alguno falle
+    let bad = steps(plan).into_iter().filter_map(|s| s()).filter(|(_, r)| r.is_err()).count();
+    (bad > 0) as i32
+}
+
 fn main() {
+    let code = open();
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+fn open() -> i32 {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let args: Vec<String> = std::env::args().collect();
         if args.len() >= 4 && args[1] == "--render" {
             render(&args[2], &args[3], args.get(4));
-            return;
+            return 0;
+        }
+        let has = |x: &str| args.iter().skip(1).any(|a| a == x);
+        if has("--silent") {
+            let code = silent(if has("--uninstall") { Action::Uninstall } else { Action::Install });
+            let _ = fs::remove_dir_all(settings::dir());
+            return code;
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let inst: HINSTANCE = GetModuleHandleW(None).map(|m| m.into()).unwrap_or_default();
@@ -1250,6 +1330,9 @@ fn main() {
         let dpi = dx as f32;
         let s = dpi / 96.0;
         let mut app = App::new(dpi);
+        if has("--uninstall") {
+            app.ask_uninstall();
+        }
         let (w, h) = ((W * s) as i32, (app.h * s) as i32);
         let wa = mi.rcWork;
         let x = wa.left + (wa.right - wa.left - w) / 2;
@@ -1271,12 +1354,18 @@ fn main() {
         // Direct2D falla si se libera cuando el proceso ya se está cerrando
         APP.with(|a| a.borrow_mut().take());
         let _ = fs::remove_dir_all(settings::dir());
+        0
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Una clave del usuario y una carpeta temporal: las pruebas no tocan las aplicaciones de Windows.
+    fn site(dir: &Path, name: &str) -> apps::Site {
+        apps::Site::new(windows::Win32::System::Registry::HKEY_CURRENT_USER, &format!(r"Software\AeConsoleSetupTest-{}-{name}", std::process::id()), dir.join("AeConsole"))
+    }
 
     fn play(plan: Plan) -> Vec<(Row, Result<(), String>)> {
         steps(plan).into_iter().filter_map(|s| s()).collect()
@@ -1292,7 +1381,10 @@ mod tests {
             fs::write(plug(v).join("VideoCopilot/FXConsole.aex"), v).unwrap();
         }
         let fx: Vec<_> = ["2025", "2026"].iter().map(|v| plug(v).join("VideoCopilot").join("FXConsole.aex")).collect();
-        let plan = |action| Plan { action, aes: vec![(1, "2026".into(), plug("2026"))], fx: fx.clone(), backup: dir.join("backup"), vendors: dir.join("vendors") };
+        let site = site(&dir, "all");
+        let setup = dir.join("descarga.exe");
+        fs::write(&setup, "setup").unwrap();
+        let plan = |action| Plan { action, aes: vec![(1, "2026".into(), plug("2026"))], fx: fx.clone(), backup: dir.join("backup"), vendors: dir.join("vendors"), site: site.clone(), setup: setup.clone() };
 
         let log = play(plan(Action::Install));
         assert!(log.iter().all(|l| l.1.is_ok()), "{log:?}");
@@ -1303,9 +1395,13 @@ mod tests {
         assert!(!fx[1].exists() && fx[0].exists());
         assert_eq!(fs::read_to_string(dir.join("backup/2026/FXConsole.aex")).unwrap(), "2026");
         assert_eq!(fs::read_dir(dir.join("vendors")).map(|d| d.count()).unwrap_or(0), LOGOS.len());
+        // queda en las aplicaciones de Windows, con su propia copia del setup
+        assert!(site.exists());
+        assert_eq!(fs::read_to_string(site.copy()).unwrap(), "setup");
 
         let log = play(plan(Action::Uninstall));
-        assert!(log.iter().all(|l| l.1.is_ok()) && log.len() == 2, "{log:?}");
+        assert!(log.iter().all(|l| l.1.is_ok()) && log.len() == 3, "{log:?}");
+        assert!(!site.exists() && !site.copy().parent().unwrap().exists());
         assert!(!plug("2026").join("AeConsole.aex").exists());
         assert_eq!(fs::read_to_string(&fx[1]).unwrap(), "2026");
         fs::remove_dir_all(&dir).unwrap();
@@ -1313,9 +1409,34 @@ mod tests {
 
     #[test]
     fn a_failed_copy_is_reported() {
-        let log = play(Plan { action: Action::Install, aes: vec![(0, "2026".into(), PathBuf::from(r"Z:\no\existe"))], fx: vec![], backup: PathBuf::new(), vendors: std::env::temp_dir().join("aeconsole-setup-test-v") });
+        let site = site(&std::env::temp_dir().join("aeconsole-setup-test-v"), "failed");
+        let log = play(Plan { action: Action::Install, aes: vec![(0, "2026".into(), PathBuf::from(r"Z:\no\existe"))], fx: vec![], backup: PathBuf::new(), vendors: std::env::temp_dir().join("aeconsole-setup-test-v"), site: site.clone(), setup: PathBuf::new() });
+        // sin instalar en ninguna versión, no aparece en Windows
+        assert!(!site.exists());
         assert!(log[0].1.as_ref().unwrap_err().starts_with("After Effects 2026:"));
         let _ = fs::remove_dir_all(std::env::temp_dir().join("aeconsole-setup-test-v"));
+    }
+
+    /// Desinstalar desde Windows: el setup que se borra es el que está abierto.
+    #[test]
+    fn the_open_copy_goes_away() {
+        let dir = std::env::temp_dir().join(format!("aeconsole-setup-test-open-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let site = site(&dir, "open");
+        let ping = PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\PING.EXE");
+        site.register(&ping, "1.2.3", 2048).unwrap();
+        // otra vez, desde la propia copia
+        site.register(&site.copy(), "1.2.4", 2048).unwrap();
+        let mut open = std::process::Command::new(site.copy()).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let r = site.unregister();
+        let left = site.copy().exists() || site.copy().parent().unwrap().exists() || site.exists();
+        let _ = open.kill();
+        let _ = open.wait();
+        let _ = fs::remove_file(std::env::temp_dir().join(format!("AeConsole-Setup-{}.old", std::process::id())));
+        assert!(r.is_ok() && !left);
+        // y repetirlo no es un error
+        assert!(site.unregister().is_ok());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
