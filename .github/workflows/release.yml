@@ -181,15 +181,18 @@ jobs:
           retention-days: 3
 
   # Installs the .pkg on both kinds of Mac and drives the console inside a program that
-  # stands in for After Effects (macos/host).
+  # stands in for After Effects (macos/host). Small updates (v0.2.4) are only tested on Intel,
+  # because GitHub is often short of Apple Silicon Macs. Important ones (v0.3.0, v1.0.0) and
+  # runs started by hand are tested on both: do that first if a small update changes Mac code.
   macos-test:
     needs: macos
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: macos-15, arch: arm64 }
-          - { os: macos-15-intel, arch: x86_64 }
+        include: >-
+          ${{ fromJSON(github.ref_type == 'tag' && !endsWith(github.ref_name, '.0')
+          && '[{"os":"macos-15-intel","arch":"x86_64"}]'
+          || '[{"os":"macos-15","arch":"arm64"},{"os":"macos-15-intel","arch":"x86_64"}]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

@@ -165,10 +165,13 @@ Releases are built by GitHub Actions (`.github/workflows/release.yml`):
    `git push origin main vX.Y.Z`.
 
 The workflow installs and uninstalls the Windows setup on a clean computer, scans it
-with Microsoft Defender, and publishes the release with `AeConsole-Setup.exe`. It installs and tests the macOS version on an Intel and an Apple Silicon Mac,
-and then adds `AeConsole.pkg` and `AeConsole-macOS.zip` to the same release, which can
-take a while when GitHub is short of Macs. Running it by hand from the Actions
-tab only builds and tests, and leaves the installers as artifacts to try first.
+with Microsoft Defender, and publishes the release with `AeConsole-Setup.exe`. Then it
+installs and tests the macOS version on an Intel Mac, and adds `AeConsole.pkg` and
+`AeConsole-macOS.zip` to the same release. Versions that end in `.0` are also tested on
+an Apple Silicon Mac first, which can take a while when GitHub is short of them.
+
+Running the workflow by hand from the Actions tab only builds and tests, on both kinds
+of Mac, and leaves the installers as artifacts to try first.
 
 With an Apple Developer account, the workflow can also sign and notarize the
 macOS installer, so "Open Anyway" is no longer needed: add the secrets listed at
